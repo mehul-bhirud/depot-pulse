@@ -10,8 +10,8 @@ Use the private team workspace and the event Kafka settings from onboarding. The
 
 ## 2. Set up the assigned Kafka connection
 
-1. In the Kafka manager supplied for your team, create the three topics below. Add your exact assigned prefix, including its separator if supplied, to each name. Use **one partition for each topic** and the event-approved replication and retention settings. Keep the whole short run available. Retain the broker endpoint and security settings from the organizer.
-2. Ensure the team broker principal can describe and write the topics used by each producer, read the appropriate topics for each consumer, and join and commit in the two consumer groups below. The transform reads the raw topic’s end offset when it starts. Topic Describe access on the raw topic allows that check. Use the assigned permissions and get help from the event workspace administrators if the controls are restricted. Kafka consumer applications create their groups by joining.
+1. In the Kafka manager supplied for your team, open **Monitoring → My Kafka access** and copy the exact prefix in the **Resource** column, including its final separator. Create the three topics below under that prefix. Keep the event’s partition, replication and retention settings. The app uses partition 0 for its ordered stream on one- or two-partition topics. Retain the broker endpoint and security settings from the organizer.
+2. Ensure the team broker principal can describe and write the topics used by each producer, read the appropriate topics for each consumer, and join and commit in the two consumer groups below. The transform reads partition 0’s end offset on the raw topic when it starts. Topic Describe access on the raw topic allows that check. Use the assigned permissions and get help from the event workspace administrators if the controls are restricted. Kafka consumer applications create their groups by joining.
 3. If your workspace uses the Broker Registry, open **Settings → Manage → Broker Registry** and add or select the event Kafka connection. The deployment also needs its runtime environment variables. Verify the bootstrap address and credentials in the workspace before deploying. [Broker Registry](https://docs.condense.io/condense/v3.0.0/broker-registry/overview) · [Kafka ACLs](https://docs.condense.io/condense/v3.0.0/security-and-compliance/access-control-list)
 
 | Resource | Name after your prefix |
@@ -22,7 +22,7 @@ Use the private team workspace and the event Kafka settings from onboarding. The
 | Transform group | `cooling-transform` |
 | Sink group | `cooling-sink` |
 
-For example, an assigned prefix of `team42-` gives `team42-cooling-raw`. Apply this to **topics and group IDs**. Use the same exact topic names in runtime variables and in the Condense canvas bindings.
+Apply the prefix to **topics and group IDs**. For a prefix ending in an underscore, keep that underscore immediately before the name in the table. Use the same exact topic names in runtime variables and in the Condense canvas bindings.
 
 ## 3. Import, publish and deploy
 

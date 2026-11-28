@@ -6,6 +6,7 @@ import { scenario } from './scenario.mjs';
 import { createTransform } from './transform.mjs';
 
 const { Kafka, logLevel } = KafkaJS;
+const DATA_PARTITION = 0;
 
 function required(env, name) {
   if (!env[name]?.trim()) throw new Error(`${name} is required`);
@@ -54,7 +55,7 @@ async function input(kafka, env, signal) {
       const messages = [];
       while (events[cursor]?.at === at) {
         const event = events[cursor++];
-        messages.push({ partition: 0, key: event.assetId ?? runId, value: JSON.stringify(event) });
+        messages.push({ partition: DATA_PARTITION, key: event.assetId ?? runId, value: JSON.stringify(event) });
       }
       await producer.send({ topic, acks: -1, messages });
     }
@@ -89,21 +90,25 @@ async function consume(kafka, groupId, topics, signal, handle) {
       autoCommit: false,
       eachMessage: async ({ topic, partition, message, heartbeat }) => {
         if (signal.aborted) return;
-        const raw = { topic, partition, offset: message.offset };
-        const kafkaTimestamp = Number(message.timestamp);
-        if (message.timestamp != null && Number.isSafeInteger(kafkaTimestamp)
-          && kafkaTimestamp >= 0 && kafkaTimestamp <= 8_640_000_000_000_000) {
-          raw.kafkaTimestamp = kafkaTimestamp;
-        }
         try {
-          let event;
-          try {
-            event = JSON.parse(message.value?.toString() ?? 'null');
-          } catch {
-            console.warn(`Ignoring invalid JSON at ${topic}/${partition}/${message.offset}`);
+          // The event broker can provision extra partitions. Every Depot Pulse
+          // event uses partition 0 so telemetry and clock pulses stay ordered.
+          if (partition === DATA_PARTITION) {
+            const raw = { topic, partition, offset: message.offset };
+            const kafkaTimestamp = Number(message.timestamp);
+            if (message.timestamp != null && Number.isSafeInteger(kafkaTimestamp)
+              && kafkaTimestamp >= 0 && kafkaTimestamp <= 8_640_000_000_000_000) {
+              raw.kafkaTimestamp = kafkaTimestamp;
+            }
+            let event;
+            try {
+              event = JSON.parse(message.value?.toString() ?? 'null');
+            } catch {
+              console.warn(`Ignoring invalid JSON at ${topic}/${partition}/${message.offset}`);
+            }
+            if (event !== undefined) await handle(event, raw, heartbeat);
           }
-          if (event !== undefined) await handle(event, raw, heartbeat);
-          await consumer.commitOffsets([{ topic, partition, offset: String(BigInt(raw.offset) + 1n) }]);
+          await consumer.commitOffsets([{ topic, partition, offset: String(BigInt(message.offset) + 1n) }]);
         } catch (error) {
           rejectStop(error);
           throw error;
@@ -128,10 +133,9 @@ async function transform(kafka, env, signal) {
   let firstLiveOffset;
   try {
     const partitions = await admin.fetchTopicOffsets(rawTopic);
-    if (partitions.length !== 1 || partitions[0].partition !== 0) {
-      throw new Error('Raw topic must have exactly one partition');
-    }
-    firstLiveOffset = BigInt(partitions[0].high);
+    const dataPartition = partitions.find(({ partition }) => partition === DATA_PARTITION);
+    if (!dataPartition) throw new Error('Raw topic must expose partition 0');
+    firstLiveOffset = BigInt(dataPartition.high);
   } finally {
     await admin.disconnect();
   }
@@ -146,7 +150,7 @@ async function transform(kafka, env, signal) {
       for (const record of output) {
         const topic = topics[record.lane];
         if (!batch.has(topic)) batch.set(topic, []);
-        batch.get(topic).push({ partition: 0, key: record.assetId ?? record.runId, value: JSON.stringify(record) });
+        batch.get(topic).push({ partition: DATA_PARTITION, key: record.assetId ?? record.runId, value: JSON.stringify(record) });
       }
       if (batch.size) await producer.sendBatch({
         acks: -1, topicMessages: [...batch].map(([topic, messages]) => ({ topic, messages })),

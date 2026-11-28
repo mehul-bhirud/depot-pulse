@@ -16,7 +16,7 @@ async function waitFor(callback, deadline = Date.now() + 20000) {
   throw new Error('Timed out waiting for the local Kafka smoke test');
 }
 
-test('live input, Kafka transform and two topic subscriptions deliver a fresh run to the app', {
+test('two-partition Kafka topics isolate the live pipeline on partition zero', {
   skip: broker ? false : 'Set COOLING_TEST_KAFKA to a disposable loopback Kafka endpoint',
   timeout: 60000,
 }, async () => {
@@ -32,7 +32,9 @@ test('live input, Kafka transform and two topic subscriptions deliver a fresh ru
   };
   const topics = [env.RAW_TOPIC, env.INSPECTION_TOPIC, env.WARNING_TOPIC];
   const groups = [env.TRANSFORM_GROUP, env.SINK_GROUP];
-  const admin = new Kafka({ clientId: prefix, brokers: [broker], logLevel: logLevel.ERROR }).admin();
+  const kafka = new Kafka({ clientId: prefix, brokers: [broker], logLevel: logLevel.ERROR });
+  const admin = kafka.admin();
+  const decoyCounts = new Map([[env.RAW_TOPIC, 3], [env.INSPECTION_TOPIC, 1], [env.WARNING_TOPIC, 1]]);
   const app = createApp({ sinkToken: token });
   const controllers = [new AbortController(), new AbortController()];
   const tasks = [];
@@ -40,7 +42,7 @@ test('live input, Kafka transform and two topic subscriptions deliver a fresh ru
   try {
     await admin.connect();
     await admin.createTopics({
-      topics: topics.map((topic) => ({ topic, numPartitions: 1, replicationFactor: 1 })),
+      topics: topics.map((topic) => ({ topic, numPartitions: 2, replicationFactor: 1 })),
       waitForLeaders: true,
     });
     app.listen(0, '127.0.0.1');
@@ -55,6 +57,46 @@ test('live input, Kafka transform and two topic subscriptions deliver a fresh ru
       const result = await admin.describeGroups(groups);
       return result.groups.every((group) => group.state === 'Stable' && group.members.length === 1);
     });
+
+    const straySource = 'unused-source-partition';
+    const strayOutput = 'unused-output-partition';
+    const strayAt = Date.now();
+    const secondary = (value) => ({ partition: 1, value: JSON.stringify(value) });
+    const writer = kafka.producer({ allowAutoTopicCreation: false });
+    await writer.connect();
+    try {
+      await writer.sendBatch({ acks: -1, topicMessages: [
+        { topic: env.RAW_TOPIC, messages: [
+          secondary({ type: 'start', runId: straySource, seq: 0, at: strayAt,
+            roster: [{ assetId: 'OUTSIDE', sensor: 'switch', cadenceSeconds: 2 }] }),
+          secondary({ type: 'reading', runId: straySource, seq: 1, at: strayAt, assetId: 'OUTSIDE', codes: ['P0217'] }),
+          secondary({ type: 'end', runId: straySource, seq: 2, at: strayAt }),
+        ] },
+        ...['inspection', 'warning'].map((lane, index) => ({
+          topic: lane === 'inspection' ? env.INSPECTION_TOPIC : env.WARNING_TOPIC,
+          messages: [secondary({
+            lane, type: 'progress', runId: strayOutput, at: strayAt, startAt: strayAt, assetId: null, index,
+            ruleVersion: 'coolant-decline-v1', raw: { topic: env.RAW_TOPIC, partition: 0, offset: '9000' },
+            payload: { status: 'finished', clockAt: strayAt, depot: 'Secondary partition fixture' },
+          })],
+        })),
+      ] });
+    } finally {
+      await writer.disconnect();
+    }
+    await waitFor(async () => {
+      if (pipelineError) throw pipelineError;
+      const committed = await Promise.all([
+        admin.fetchOffsets({ groupId: env.TRANSFORM_GROUP, topics: [env.RAW_TOPIC] }),
+        admin.fetchOffsets({ groupId: env.SINK_GROUP, topics: [env.INSPECTION_TOPIC, env.WARNING_TOPIC] }),
+      ]);
+      return committed.flat().length === topics.length && committed.flat().every(({ topic, partitions }) =>
+        partitions.some(({ partition, offset }) => partition === 1 && offset === String(decoyCounts.get(topic))));
+    });
+    const before = await fetch(base + '/api/board');
+    assert.equal(before.status, 200);
+    assert.deepEqual((await before.json()).runs, [], 'secondary partition fixtures must never reach the board');
+
     await runPipeline('input', env);
     const board = await waitFor(async () => {
       if (pipelineError) throw pipelineError;
@@ -73,6 +115,8 @@ test('live input, Kafka transform and two topic subscriptions deliver a fresh ru
     const firstWarning = board.warnings[0];
     assert.equal(firstInspection.output.topic, env.INSPECTION_TOPIC);
     assert.equal(firstWarning.firstOutput.topic, env.WARNING_TOPIC);
+    assert.equal(firstInspection.output.partition, 0);
+    assert.equal(firstWarning.firstOutput.partition, 0);
     assert.equal(typeof firstInspection.firstSampleRaw.kafkaTimestamp, 'number');
     for (const [source, processedAt, output, receivedAt, eventAt] of [
       [firstInspection.qualifiedRaw, firstInspection.processedAt, firstInspection.output,
@@ -98,8 +142,10 @@ test('live input, Kafka transform and two topic subscriptions deliver a fresh ru
     }
     for (const topic of topics) {
       const offsets = await admin.fetchTopicOffsets(topic);
-      assert.equal(offsets.length, 1);
-      assert.ok(BigInt(offsets[0].high) > 0n, `${topic} should contain live Kafka records`);
+      const byPartition = new Map(offsets.map(({ partition, high }) => [partition, high]));
+      assert.equal(byPartition.size, 2);
+      assert.ok(BigInt(byPartition.get(0)) > 0n, `${topic} should contain live Kafka records in partition zero`);
+      assert.equal(byPartition.get(1), String(decoyCounts.get(topic)), `${topic} should contain only fixtures in partition one`);
     }
     const action = await fetch(base + '/api/actions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -122,6 +168,7 @@ test('live input, Kafka transform and two topic subscriptions deliver a fresh ru
     assert.deepEqual(coverage.run.quality, {
       total: 2, byReason: { 'Abrupt level change': 1, 'Conflicting observation ID': 1 }, byAsset: { A17: 1, B04: 1 },
     });
+    assert.deepEqual(coverage.runs.map(({ id }) => id), [coverage.run.id, board.run.id]);
   } finally {
     controllers.forEach((controller) => controller.abort());
     await Promise.allSettled(tasks);
