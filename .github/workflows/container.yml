@@ -25,7 +25,9 @@ jobs:
           GHCR_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA::7}"
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image="$repository:${GITHUB_SHA::7}"
+          version="$(jq -er '.version' package.json)"
           docker build --platform linux/amd64 \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
@@ -33,5 +35,6 @@ jobs:
           docker run --rm "$image" node --check src/pipeline.mjs
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker push "$image"
+          docker buildx imagetools create --tag "$repository:$version" --tag "$repository:latest" "$image"
           docker logout ghcr.io
-          printf 'Published `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Published `%s` and Condense version `%s:%s`\n' "$image" "$repository" "$version" >> "$GITHUB_STEP_SUMMARY"
