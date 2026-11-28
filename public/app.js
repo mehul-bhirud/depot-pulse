@@ -135,6 +135,12 @@ function scheduledTime(value) {
   return Number.isFinite(value) ? `${clock(value)} IST` : 'unscheduled';
 }
 
+function revisionLeadTime(departureAt, revisedAt) {
+  if (!Number.isFinite(departureAt) || !Number.isFinite(revisedAt)) return '';
+  const label = departureAt <= revisedAt ? 'due by update' : `${age(departureAt, revisedAt)} left at update`;
+  return ` · ${label}`;
+}
+
 function downloadHandoff() {
   if (!board?.run) return;
   const { run, inspections, warnings, roster } = board;
@@ -457,8 +463,8 @@ function renderDetail(detail) {
   updateHtml('departure-revision', revision ? `
     <div class="revision-heading"><strong>Departure updated</strong>
       <small>${escapeHtml(revision.source)} · ${clock(revision.revisedAt)} IST</small></div>
-    <div class="revision-times"><span>Was <strong>${scheduledTime(revision.previousDepartureAt)}</strong></span>
-      <span>Now <strong>${scheduledTime(revision.departureAt)}</strong></span></div>
+    <div class="revision-times"><span>Was <strong>${scheduledTime(revision.previousDepartureAt)}</strong>${revisionLeadTime(revision.previousDepartureAt, revision.revisedAt)}</span>
+      <span>Now <strong>${scheduledTime(revision.departureAt)}</strong>${revisionLeadTime(revision.departureAt, revision.revisedAt)}</span></div>
     <dl class="revision-records"><dt>Raw schedule record</dt><dd>${escapeHtml(provenance(revision.raw))}</dd>
       <dt>Derived update</dt><dd>${escapeHtml(provenance(revision.output))}</dd></dl>` : '');
   updateText('route-raw', shown.qualifiedRaw?.offset ?? '—');
