@@ -1,7 +1,14 @@
+import { buildBayPlan, readBayCapacity } from './bay-plan.mjs';
+
 export const RULE_VERSION = 'coolant-decline-v1';
 const BIN_MS = 30_000;
 const SETTLE_MS = 10_000;
 const MAX_RUN_MS = 20 * 60_000;
+const MAX_PENDING_CAPACITY = MAX_RUN_MS / 5_000;
+const FEED_SILENCE_MS = 30_000;
+const RECOVERY_OBSERVATION_COUNT = 3;
+const RECOVERY_SPAN_MS = 4_000;
+const MAX_RECOVERY_GAP_MS = 6_000;
 const ABRUPT_CHANGE = 'Abrupt level change';
 const id = value => typeof value === 'string' && /^[\w.-]{1,80}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
@@ -75,23 +82,61 @@ function settle(asset, bucket, startAt, clockAt, raw, processedAt) {
   asset.latest = result;
 }
 
-function assetState(info) {
+function assetState(info, trackFeedRecovery) {
   return {
-    info, open: new Map(), bins: [], previous: null, lastAt: null, lastCodeAt: null,
+    info, initialDepartureAt: info.departureAt, open: new Map(), bins: [], previous: null, lastAt: null, lastCodeAt: null,
     first: null, latest: null, warning: null, issue: null,
     scheduleRevision: null, seenRevisions: new Set(),
+    recoveryProbe: trackFeedRecovery && info.sensor === 'analog'
+      ? { firstAt: null, firstRaw: null, lastAt: -1, lastSeq: -1, count: 0 } : null,
+    feedRecovery: null,
   };
+}
+
+function observeFeedRecovery(asset, event, raw, startAt) {
+  const probe = asset.recoveryProbe;
+  if (!probe || event.at <= probe.lastAt || event.seq <= probe.lastSeq) return;
+  if (event.at - startAt < FEED_SILENCE_MS) {
+    asset.recoveryProbe = null;
+    return;
+  }
+  if (probe.firstAt === null || event.at - probe.lastAt > MAX_RECOVERY_GAP_MS) {
+    probe.firstAt = event.at;
+    probe.firstRaw = raw;
+    probe.count = 0;
+  }
+  probe.lastAt = event.at;
+  probe.lastSeq = event.seq;
+  probe.count++;
+  if (probe.count >= RECOVERY_OBSERVATION_COUNT && event.at - probe.firstAt >= RECOVERY_SPAN_MS) {
+    asset.feedRecovery = { firstAt: probe.firstAt, confirmedAt: event.at, firstRaw: probe.firstRaw, confirmedRaw: raw };
+    asset.recoveryProbe = null;
+  }
 }
 
 function coverage(asset, clockAt) {
   const { sensor, cadenceSeconds } = asset.info;
-  const feed = asset.lastAt === null ? 'silent' : clockAt - asset.lastAt >= 30_000 ? 'stale' : 'current';
+  const feed = asset.lastAt === null ? 'silent' : clockAt - asset.lastAt >= FEED_SILENCE_MS ? 'stale' : 'current';
   const level = sensor !== 'analog' ? 'switch'
     : cadenceSeconds !== 2 ? 'unsupported'
       : asset.first ? 'qualified' : asset.bins.length === 4 ? 'evaluated' : 'collecting';
   return { info: asset.info, feed, level, lastAt: asset.lastAt, lastCodeAt: asset.lastCodeAt,
     validBins: asset.bins.length, issue: asset.issue, first: asset.first, latest: asset.latest,
-    ...(asset.scheduleRevision ? { scheduleRevision: asset.scheduleRevision } : {}) };
+    ...(asset.scheduleRevision ? { scheduleRevision: asset.scheduleRevision } : {}),
+    ...(asset.feedRecovery && asset.feedRecovery.confirmedAt <= clockAt ? { feedRecovery: asset.feedRecovery } : {}) };
+}
+
+function planAtSourceClock(active) {
+  const ready = active.pendingCapacity.findLastIndex(snapshot => snapshot.updatedAt <= active.clockAt);
+  if (ready >= 0) {
+    active.capacity = active.pendingCapacity[ready];
+    active.pendingCapacity.splice(0, ready + 1);
+  }
+  const plan = buildBayPlan({
+    asOf: active.clockAt, capacity: active.capacity, assets: active.assets, previousPlan: active.lastBayPlan,
+  });
+  if (plan) active.lastBayPlan = plan;
+  return plan;
 }
 
 export function createTransform({ now = Date.now } = {}) {
@@ -111,9 +156,10 @@ export function createTransform({ now = Date.now } = {}) {
           index: derived.length, ruleVersion: RULE_VERSION, startAt: active.startAt,
         });
       };
-      const progress = status => {
+      const progress = (status, bayPlan) => {
         for (const lane of lanes) {
-          emit(lane, 'progress', null, { status, clockAt: active.clockAt, depot: active.depot });
+          emit(lane, 'progress', null, { status, clockAt: active.clockAt, depot: active.depot,
+            ...(lane === 'inspection' && bayPlan ? { bayPlan } : {}) });
         }
       };
       if (event.type === 'start') {
@@ -126,12 +172,12 @@ export function createTransform({ now = Date.now } = {}) {
           assets.set(row.assetId, assetState({
             assetId: row.assetId, sensor: row.sensor, departureAt: row.departureAt ?? null,
             cadenceSeconds: Number.isFinite(row.cadenceSeconds) ? row.cadenceSeconds : null,
-          }));
+          }, event.trackFeedRecovery === true));
         }
         active = {
           id: event.runId, startAt: event.at, clockAt: event.at, assets, settled: -1,
           depot: typeof event.depot === 'string' ? event.depot.slice(0, 80) : 'Fleet depot',
-          seen: new Map(), ended: false,
+          seen: new Map(), ended: false, capacity: null, pendingCapacity: [], lastBayPlan: null,
         };
         runs.add(active.id);
         if (runs.size > 50) runs.delete(runs.values().next().value);
@@ -158,7 +204,19 @@ export function createTransform({ now = Date.now } = {}) {
           emit('inspection', asset.first ? 'inspection' : 'coverage', assetId, coverage(asset, event.at));
         }
         active.ended = event.type === 'end';
-        progress(active.ended ? 'finished' : 'running');
+        const plan = event.type === 'clock' ? planAtSourceClock(active) : undefined;
+        progress(active.ended ? 'finished' : 'running', plan);
+        return derived;
+      }
+      if (event.type === 'bay-capacity') {
+        const snapshot = readBayCapacity(event, raw);
+        const pending = active.pendingCapacity;
+        const latestRevision = pending.at(-1)?.revision ?? active.capacity?.revision ?? 0;
+        if (!snapshot || snapshot.revision <= latestRevision) return derived;
+        // A newer revision supersedes earlier ones with the same or a later effective time.
+        const replaceAt = pending.findIndex(candidate => candidate.updatedAt >= snapshot.updatedAt);
+        if (replaceAt >= 0) pending.splice(replaceAt, pending.length - replaceAt, snapshot);
+        else if (pending.length < MAX_PENDING_CAPACITY) pending.push(snapshot);
         return derived;
       }
       const asset = active.assets.get(event.assetId);
@@ -224,6 +282,7 @@ export function createTransform({ now = Date.now } = {}) {
       bucket.times.add(event.at);
       if (finite(event.levelPct, 0, 100)) {
         bucket.samples.push({ at: event.at, level: Math.round(event.levelPct * 100), raw });
+        observeFeedRecovery(asset, event, raw, active.startAt);
       }
       if (finite(event.tempC, -40, 130)) bucket.thermal.push({ at: event.at, temp: Math.round(event.tempC * 100) });
       return derived;

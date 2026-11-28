@@ -1,6 +1,6 @@
 export function configuredScenario(variant = 'handover') {
-  if (!['handover', 'coverage-check', 'reschedule'].includes(variant)) {
-    throw new Error('SCENARIO must be handover, coverage-check or reschedule');
+  if (!['handover', 'coverage-check', 'reschedule', 'bay-conflict', 'coverage-recovery'].includes(variant)) {
+    throw new Error('SCENARIO must be handover, coverage-check, reschedule, bay-conflict or coverage-recovery');
   }
   return variant;
 }
@@ -20,10 +20,14 @@ export function scenario({
   }));
   const events = [];
   const coverageCheck = variant === 'coverage-check';
+  const bayConflict = variant === 'bay-conflict';
+  const coverageRecovery = variant === 'coverage-recovery';
   const push = (type, second, data = {}) => events.push({
     type, runId, at: startAt + second * 1000, seq: events.length, ...data,
   });
-  push('start', 0, { roster, depot: 'Pune depot' });
+  push('start', 0, { roster, depot: 'Pune depot', ...(coverageRecovery ? { trackFeedRecovery: true } : {}) });
+  const firstBay = { bayId: 'bay-1', availableAt: startAt };
+  if (bayConflict) push('bay-capacity', 0, { revision: 1, bays: [firstBay] });
   for (let second = 0; second < durationSeconds; second++) {
     if (second % 2 === 0) {
       const bin = Math.min(3, Math.floor(second / 30));
@@ -48,14 +52,27 @@ export function scenario({
           events.push({ ...events.at(-1), levelPct: 88 });
         }
       }
+      if (coverageRecovery && second >= 60) {
+        push('reading', second, {
+          assetId: 'E03', rpm: 1250, observed: true, levelPct: 95, codes: [],
+          ...(!omitTemperature ? { tempC: 88 } : {}),
+        });
+      }
     }
-    if (second > 0 && second % 5 === 0) push('clock', second);
-    if (variant === 'reschedule' && (second === 145 || second === 150)) {
+    const pulse = second > 0 && second % 5 === 0;
+    if (pulse && !bayConflict) push('clock', second);
+    if ((variant === 'reschedule' || bayConflict) && (second === 145 || second === 150)) {
       push('schedule', second, {
         assetId: 'A17', revision: second === 145 ? 2 : 1,
         departureAt: startAt + (second === 145 ? 360_000 : 600_000), source: 'Simulated dispatch',
       });
     }
+    if (bayConflict && second === 170) {
+      push('bay-capacity', second, {
+        revision: 2, bays: [firstBay, { bayId: 'bay-2', availableAt: startAt + second * 1000 }],
+      });
+    }
+    if (pulse && bayConflict) push('clock', second);
   }
   // Give the last complete bin its ordinary settlement allowance.
   const lastClock = Math.max(durationSeconds, Math.floor(durationSeconds / 30) * 30 + 10);

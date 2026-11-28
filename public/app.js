@@ -19,6 +19,8 @@ const coverageNames = {
 };
 const findingTypes = ['Physical concern observed', 'Sensor/service explanation', 'No issue found', 'Inconclusive'];
 const coverageOutcomes = ['Telematics check requested', 'Manual inspection requested', 'Unable to verify'];
+const bayResponses = ['Request another staffed bay', 'Ask dispatch to review departure', 'Hand off capacity conflict'];
+const bayTriggers = { inspection: 'Inspections qualified', departure: 'Departure revised', capacity: 'Staffed bays updated', clock: 'Time constraint changed' };
 let selected = '';
 let selectedRun = '';
 let pendingTruck = '';
@@ -26,6 +28,9 @@ let pendingRun = '';
 let evidenceView = 'first';
 let activeBin = null;
 let rosterFilter = 'all';
+let selectedBayPlan = '';
+let bayRun = '';
+let pendingBayPlan = '';
 let board;
 let loadNumber = 0;
 let working = false;
@@ -141,6 +146,101 @@ function revisionLeadTime(departureAt, revisedAt) {
   return ` · ${label}`;
 }
 
+function bayPlanSummary({ slots = [], lateCount, unscheduled }) {
+  const gaps = [lateCount ? `${lateCount} projected late` : '',
+    unscheduled.length ? `${unscheduled.length} unscheduled` : ''].filter(Boolean);
+  return gaps.join(' · ') || (slots.length ? 'All checks fit' : 'No waiting checks');
+}
+
+function bayOrderDetail(plan, comparison, title, endAt) {
+  const position = at => Math.max(0, Math.min(100, (at - plan.asOf) / (endAt - plan.asOf) * 100)).toFixed(2);
+  const jobs = new Map(plan.jobs.map(job => [job.assetId, job]));
+  return `<section class="bay-order"><div class="bay-order-title"><h3>${title}</h3>
+    <span>${bayPlanSummary(comparison)}</span></div>
+    <ol class="bay-slots">${comparison.slots.map(({ assetId, bayId, startAt, finishAt, lateMs }) => {
+    const { departureAt } = jobs.get(assetId);
+    return `<li class="bay-slot${lateMs ? ' bay-slot-late' : ''}">
+      <div class="bay-slot-head"><strong>${escapeHtml(assetId)}</strong>
+        <span>${escapeHtml(bayId)} · ${clock(startAt)}–${clock(finishAt)}</span>
+        <strong>${lateMs ? `${age(lateMs, 0)} late` : 'Fits'}</strong></div>
+      <div class="bay-track" aria-hidden="true" data-start="${position(startAt)}" data-end="${position(finishAt)}"
+        data-departure="${position(departureAt)}"><span></span></div>
+      <div class="bay-departure">Scheduled departure ${clock(departureAt)} IST</div></li>`;
+  }).join('')}</ol>
+    ${comparison.unscheduled.length ? `<p class="bay-unscheduled">${comparison.unscheduled.map(id =>
+    `${escapeHtml(id)} · ${jobs.get(id).departureAt == null ? 'departure unknown' : 'no staffed slot'}`).join(' / ')}</p>` : ''}</section>`;
+}
+
+function renderBayForecast(run, plans = []) {
+  const panel = el('bay-forecast');
+  panel.hidden = !plans.length;
+  if (bayRun !== (run?.id ?? '')) {
+    bayRun = run?.id ?? '';
+    selectedBayPlan = '';
+  }
+  if (!plans.length) return;
+  if (pendingBayPlan) {
+    selectedBayPlan = plans.some(plan => plan.id === pendingBayPlan) ? pendingBayPlan : '';
+    pendingBayPlan = '';
+  }
+  const latest = plans.at(-1);
+  const plan = plans.find(item => item.id === selectedBayPlan) ?? latest;
+  const { asOf, capacity, recommended, originalOrder, response } = plan;
+  updateText('bay-status', bayPlanSummary(recommended));
+  el('bay-status').classList.toggle('bay-at-risk', Boolean(recommended.lateCount || recommended.unscheduled.length));
+  updateHtml('bay-checkpoints', `<button class="bay-live" type="button" data-bay-plan="" data-focus-key="bay-follow"
+    aria-pressed="${!selectedBayPlan}">Follow latest</button>${plans.map(item =>
+    `<button type="button" data-bay-plan="${escapeHtml(item.id)}" data-focus-key="bay-${escapeHtml(item.id)}"
+      aria-pressed="${selectedBayPlan === item.id}"><time>+${age(item.asOf, run.startAt)}</time>
+      <span>${escapeHtml(bayTriggers[item.trigger])}</span><small>${bayPlanSummary(item.recommended)}</small></button>`).join('')}`);
+  const previousSlot = new Map(originalOrder.slots.map(slot => [slot.assetId, slot.lateMs]));
+  const compare = recommended.slots.some(slot => slot.lateMs !== previousSlot.get(slot.assetId));
+  const endAt = Math.max(asOf + 1, ...plan.jobs.map(job => job.departureAt ?? asOf),
+    ...recommended.slots.map(slot => slot.finishAt), ...originalOrder.slots.map(slot => slot.finishAt));
+  const content = el('bay-content');
+  const draft = content.querySelector('[data-bay-response]');
+  const draftValues = draft?.dataset.bayResponse === plan.id ? new FormData(draft) : null;
+  const traceOpen = content.querySelector('details')?.open && content.dataset.checkpoint === plan.id;
+  const canRespond = recommended.lateCount || recommended.unscheduled.some(id =>
+    plan.jobs.find(job => job.assetId === id).departureAt != null);
+  const changed = updateHtml('bay-content', `<div class="bay-brief">
+    <div><strong>${selectedBayPlan ? 'Replay checkpoint' : 'Latest forecast'} · +${age(asOf, run.startAt)}</strong>
+    <small>${capacity.bays.length} staffed ${capacity.bays.length === 1 ? 'bay' : 'bays'} · ${age(plan.checkDurationMs, 0)} per simulated check · assumes work has not started</small></div>
+    <p><i aria-hidden="true"></i> Scheduled departure</p></div>
+    <div class="bay-orders${compare ? ' bay-comparison' : ''}">
+      ${bayOrderDetail(plan, recommended, 'Current departure order', endAt)}
+      ${compare ? bayOrderDetail(plan, originalOrder, 'Original departure order · same conditions', endAt) : ''}</div>
+    ${response ? `<div class="bay-response"><strong>${escapeHtml(response.action)}</strong>
+      <span>${escapeHtml(response.actor)} · ${clock(response.recordedAt)} IST</span>
+      <p>${escapeHtml(response.reason)}</p></div>` : canRespond ? `<form class="bay-response"
+      data-bay-response="${escapeHtml(plan.id)}">
+        <label>Coordinator response <select name="decision" required data-focus-key="bay-decision">
+          <option value="">Select an action</option>${bayResponses.map(action => `<option>${action}</option>`).join('')}</select></label>
+        <label class="bay-reason">Reason <input name="reason" required maxlength="240" data-focus-key="bay-reason"></label>
+        <button type="submit" data-focus-key="bay-save">Record response</button></form>` : ''}
+    <details class="provenance bay-receipts"><summary>Forecast records</summary><dl>
+      <dt>Staffed bay update · revision ${capacity.revision}</dt><dd>${escapeHtml(provenance(capacity.raw))}</dd>
+      <dt>Source clock</dt><dd>${escapeHtml(provenance(plan.raw))}</dd>
+      <dt>Derived forecast</dt><dd>${escapeHtml(provenance(plan.output))}</dd>
+      ${plan.jobs.filter(job => job.scheduleRaw).map(job => `<dt>${escapeHtml(job.assetId)} dispatch revision</dt>
+        <dd>${escapeHtml(provenance(job.scheduleRaw))}</dd>`).join('')}</dl></details>`);
+  if (!changed) return;
+  content.dataset.checkpoint = plan.id;
+  if (draftValues) {
+    const form = content.querySelector('[data-bay-response]');
+    if (form) {
+      form.elements.decision.value = draftValues.get('decision');
+      form.elements.reason.value = draftValues.get('reason');
+    }
+  }
+  if (traceOpen) content.querySelector('details').open = true;
+  for (const track of content.querySelectorAll('.bay-track')) {
+    track.style.setProperty('--bay-start', `${track.dataset.start}%`);
+    track.style.setProperty('--bay-end', `${track.dataset.end}%`);
+    track.style.setProperty('--bay-departure', `${track.dataset.departure}%`);
+  }
+}
+
 function downloadHandoff() {
   if (!board?.run) return;
   const { run, inspections, warnings, roster } = board;
@@ -166,6 +266,17 @@ function downloadHandoff() {
       `  No vehicle data at ${reportTimestamp(evidence.sourceClockAt)} source time · raw ${line(provenance(evidence.raw))} · derived ${line(provenance(evidence.output))}`,
     ];
   });
+  const forecastLines = (board.bayPlans ?? []).flatMap(plan => [
+    `- ${reportTimestamp(plan.asOf)} · ${line(bayTriggers[plan.trigger])} · ${bayPlanSummary(plan.recommended)}`,
+    `  ${plan.capacity.bays.length} staffed bays · ${age(plan.checkDurationMs, 0)} per simulated check`,
+    ...[plan.recommended, plan.originalOrder].map((order, index) =>
+      `  ${index ? 'Original' : 'Current'} departure order · ${order.slots.map(slot =>
+        `${line(slot.assetId)} ${clock(slot.finishAt)} IST (${slot.lateMs ? `${age(slot.lateMs, 0)} late` : 'fits'})`).join(', ')} · ${bayPlanSummary(order)}`),
+    `  Capacity raw ${line(provenance(plan.capacity.raw))} · clock raw ${line(provenance(plan.raw))} · derived ${line(provenance(plan.output))}`,
+    ...(plan.response ? [`  ${line(plan.response.action)} · ${line(plan.response.actor)} at ${reportTimestamp(plan.response.recordedAt)} · ${line(plan.response.reason)}`] : []),
+  ]);
+  const recoveryLines = roster.filter(item => item.feedRecovery).map(({ info, feedRecovery }) =>
+    `- ${info.assetId} · First fresh reading ${reportTimestamp(feedRecovery.firstAt)} · confirmed ${reportTimestamp(feedRecovery.confirmedAt)} · first raw ${line(provenance(feedRecovery.firstRaw))} · confirmation raw ${line(provenance(feedRecovery.confirmedRaw))}`);
   const sections = [
     'Cooling inspection handoff · Simulated', `${line(run.depot)} · Run ${line(run.id)}`,
     `Source clock ${reportTimestamp(run.clockAt)} · ${line(run.state)}`, '',
@@ -176,6 +287,8 @@ function downloadHandoff() {
     '', 'Roster coverage',
     ...roster.map(item => `- ${item.info.assetId} · ${coverageNames[item.level]} · feed ${item.feed} · last observed ${reportTimestamp(item.lastAt)}`),
     ...(followupLines.length ? ['', 'Coverage follow-ups', ...followupLines] : []),
+    ...(recoveryLines.length ? ['', 'Telemetry recovery evidence', ...recoveryLines] : []),
+    ...(forecastLines.length ? ['', 'Simulated inspection bay forecasts', ...forecastLines] : []),
     ...(run.quality?.total ? ['', 'Flagged source records', ...Object.entries(run.quality.byReason)
     .map(([reason, count]) => `- ${line(reason)} · ${count}`)] : []),
     '', 'Continue the fleet’s routine pre-trip procedures.',
@@ -195,6 +308,8 @@ function linkBoard() {
   url.searchParams.set('run', board.run.id);
   if (selected) url.searchParams.set('truck', selected);
   else url.searchParams.delete('truck');
+  if (selectedBayPlan) url.searchParams.set('plan', selectedBayPlan);
+  else url.searchParams.delete('plan');
   url.hash = '';
   if (!navigator.clipboard) return feedback(url.href);
   navigator.clipboard.writeText(url.href).then(
@@ -276,6 +391,7 @@ const chartObserver = new ResizeObserver(() => {
 
 function render() {
   const { run, runs, warnings, inspections, roster } = board;
+  renderBayForecast(run, board.bayPlans);
   const filter = el('run-select');
   const choose = filter.value;
   updateHtml('run-select', '<option value="">Latest</option>' + runs.map(item =>
@@ -378,7 +494,8 @@ function render() {
   updateHtml('roster', shownRoster.length ? table(['Truck', 'Feed', 'Level evidence'], shownRoster.map(row =>
     `<tr><td><strong>${escapeHtml(row.info.assetId)}</strong></td>
        <td class="chip ${row.feed !== 'current' ? 'attention' : ''}">${{ silent: 'No vehicle data', stale: 'Stale', current: 'Current' }[row.feed]}
-         <small>${row.lastAt == null ? 'Awaiting first reading' : `Last seen ${clock(row.lastAt)} IST`}</small></td>
+         <small>${row.lastAt == null ? 'Awaiting first reading' : `Last seen ${clock(row.lastAt)} IST`}</small>
+         ${row.feedRecovery ? `<small class="feed-recovery">${row.feed === 'current' ? 'Telemetry returned' : 'Earlier recovery'} · ${clock(row.feedRecovery.confirmedAt)} IST</small>` : ''}</td>
        <td>${escapeHtml(coverageNames[row.level])}${quality?.byAsset?.[row.info.assetId] > 0
     ? `<small>${number(quality.byAsset[row.info.assetId])} flagged records</small>` : ''}${row.level === 'collecting'
     ? `<small>${row.validBins}/4 bins${row.issue ? ` · ${escapeHtml(row.issue)}` : ''}</small>` : ''}</td></tr>`))
@@ -398,6 +515,8 @@ function renderCoverageFollowups(roster, run) {
     const asset = escapeHtml(row.info.assetId);
     const key = `${escapeHtml(run.id)}/${asset}/coverage`;
     const followup = row.coverageFollowup;
+    const recoveryCurrent = row.feed === 'current' && row.feedRecovery;
+    const outcomes = recoveryCurrent ? [...coverageOutcomes, 'Telemetry return verified'] : coverageOutcomes;
     const label = followup?.outcome
       ? `${escapeHtml(followup.outcome)} · ${escapeHtml(followup.completedBy)}`
       : followup ? `Assigned to ${escapeHtml(followup.owner)}` : 'No vehicle data after the first 30 seconds';
@@ -406,10 +525,11 @@ function renderCoverageFollowups(roster, run) {
       : !followup.outcome && actor === followup.owner
         ? `<form data-coverage-followup data-asset="${asset}">
           <label>Outcome <select name="outcome" data-focus-key="${key}/outcome" required><option value="">Select an outcome</option>
-          ${coverageOutcomes.map(outcome => `<option>${outcome}</option>`).join('')}</select></label>
+          ${outcomes.map(outcome => `<option>${outcome}</option>`).join('')}</select></label>
           <button type="submit" data-focus-key="${key}/finish">Close follow-up</button></form>` : '';
     return `<article class="coverage-followup"><div><strong>${asset}</strong>
       <small>${label}</small>${followup ? `<small>No vehicle data at ${clock(followup.evidence.sourceClockAt)} IST source time</small>` : ''}
+      ${row.feedRecovery && !followup?.outcome ? `<small class="feed-recovery">${recoveryCurrent ? 'Telemetry returned' : 'Earlier telemetry recovery'} at ${clock(row.feedRecovery.confirmedAt)} IST · coordinator review open</small>` : ''}
       </div>${action}</article>`;
   }).join('');
   if (updateHtml('coverage-followups', html)) {
@@ -563,6 +683,10 @@ async function act(action, assetId, result) {
     const payload = { runId: board.run.id, assetId, action, actor };
     if (action === 'finding') payload.finding = result;
     if (action === 'finish-coverage') payload.outcome = result;
+    if (action === 'record-bay-response') {
+      delete payload.assetId;
+      Object.assign(payload, { planId: assetId, decision: result.get('decision'), reason: result.get('reason') });
+    }
     const response = await fetch('/api/actions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(4500),
       body: JSON.stringify(payload),
@@ -571,7 +695,8 @@ async function act(action, assetId, result) {
     feedback({ claim: `Inspection claimed for ${assetId}.`,
       acknowledge: `Warning acknowledged for ${assetId}.`, finding: `Finding recorded for ${assetId}.`,
       'claim-coverage': `Coverage follow-up claimed for ${assetId}.`,
-      'finish-coverage': `Coverage follow-up closed for ${assetId}.` }[action]);
+      'finish-coverage': `Coverage follow-up closed for ${assetId}.`,
+      'record-bay-response': 'Response recorded against this forecast.' }[action]);
   } catch (error) {
     feedback(error.message || 'Could not record the action.');
   } finally {
@@ -584,6 +709,7 @@ el('actor').value = localStorage.getItem('cooling-actor') ?? '';
 const query = new URLSearchParams(location.search);
 pendingRun = query.get('run') ?? '';
 pendingTruck = query.get('truck') ?? '';
+pendingBayPlan = query.get('plan') ?? '';
 el('actor').addEventListener('input', () => {
   localStorage.setItem('cooling-actor', el('actor').value);
   if (board) render();
@@ -591,6 +717,7 @@ el('actor').addEventListener('input', () => {
 el('run-select').addEventListener('change', () => {
   viewChanging = true;
   pendingTruck = '';
+  pendingBayPlan = '';
   feedback('');
   refresh();
 });
@@ -613,6 +740,11 @@ document.addEventListener('click', event => {
 
   const button = event.target.closest('button');
   if (!button) return;
+  if (Object.hasOwn(button.dataset, 'bayPlan') && board?.run && !viewChanging) {
+    selectedBayPlan = button.dataset.bayPlan;
+    renderBayForecast(board.run, board.bayPlans);
+    return;
+  }
   if (button.dataset.rosterFilter && board) {
     rosterFilter = button.dataset.rosterFilter;
     render();
@@ -634,6 +766,10 @@ document.addEventListener('click', event => {
   }
   if (button.dataset.action) act(button.dataset.action, button.dataset.asset);
 });
+el('bay-content').addEventListener('focusin', event => {
+  const form = event.target.closest('[data-bay-response]');
+  if (form) selectedBayPlan = form.dataset.bayResponse;
+});
 document.addEventListener('submit', event => {
   const form = event.target;
   if (form.id === 'finding-form') {
@@ -642,6 +778,9 @@ document.addEventListener('submit', event => {
   } else if (form.hasAttribute('data-coverage-followup')) {
     event.preventDefault();
     act('finish-coverage', form.dataset.asset, new FormData(form).get('outcome'));
+  } else if (form.hasAttribute('data-bay-response')) {
+    event.preventDefault();
+    act('record-bay-response', form.dataset.bayResponse, new FormData(form));
   }
 });
 

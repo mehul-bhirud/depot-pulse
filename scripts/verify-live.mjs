@@ -7,12 +7,14 @@ const expectedTrucks = ['A17', 'B04', 'C11', 'D09', 'E03'];
 const expectedCases = ['C11', 'A17'];
 const runIdPattern = /^[\w.-]{1,80}$/;
 const topicPattern = /^[\w.-]{1,249}$/;
+const bayCheckDurationMs = 150_000;
+const bayCheckpoints = [[130, 'inspection'], [145, 'departure'], [170, 'capacity']];
 
 const usage = [
   'Usage: node scripts/verify-live.mjs [run-id]',
   'Set BOARD_URL to the hosted board origin and APP_TOKEN to the board password.',
   'Optional: BOARD_USERNAME, VERIFY_TIMEOUT_SECONDS (300), VERIFY_POLL_MS (2000), VERIFY_RAW_TOPIC.',
-  'Set VERIFY_SCENARIO=reschedule to verify the departure revision scenario. The default is handover.',
+  'Set VERIFY_SCENARIO=reschedule for departure revisions or bay-conflict for inspection bay forecasts. The default is handover.',
   'Without a run ID, start the input deployment after this verifier asks for a fresh run.',
 ].join('\n');
 
@@ -48,7 +50,8 @@ function settings(args, env) {
   requireCheck(!env.VERIFY_RAW_TOPIC || topicPattern.test(env.VERIFY_RAW_TOPIC),
     'VERIFY_RAW_TOPIC must be a valid Kafka topic name');
   const scenario = env.VERIFY_SCENARIO ?? 'handover';
-  requireCheck(['handover', 'reschedule'].includes(scenario), 'VERIFY_SCENARIO must be handover or reschedule');
+  requireCheck(['handover', 'reschedule', 'bay-conflict'].includes(scenario),
+    'VERIFY_SCENARIO must be handover, reschedule or bay-conflict');
   return {
     origin, runId: args[0], rawTopic: env.VERIFY_RAW_TOPIC, scenario,
     timeoutMs: integer(env.VERIFY_TIMEOUT_SECONDS, 300, 1, 1800, 'VERIFY_TIMEOUT_SECONDS') * 1000,
@@ -112,6 +115,108 @@ function requireFreshReschedule(runId, observation) {
     `Finished run ${runId} lacked an observed unclaimed A17-first queue after the schedule revision and before completion.`);
 }
 
+function samePosition(actual, expected) {
+  return actual?.topic === expected.topic && actual.partition === expected.partition && actual.offset === expected.offset;
+}
+
+function verifyBaySchedule(schedule, expectedSlots, startAt, plan, description) {
+  const lateCount = expectedSlots.filter(([, , late]) => late > 0).length;
+  requireCheck(schedule?.lateCount === lateCount && Array.isArray(schedule.unscheduled) && schedule.unscheduled.length === 0
+    && Array.isArray(schedule.slots) && schedule.slots.length === expectedSlots.length,
+  `Expected ${description} to schedule both checks, with ${lateCount} projected misses`);
+  for (const [index, [assetId, begin, late]] of expectedSlots.entries()) {
+    const slot = schedule.slots[index];
+    const bay = plan.capacity.bays.find(bay => bay.bayId === slot?.bayId);
+    const start = startAt + begin * 1000;
+    requireCheck(bay?.availableAt <= start && slot.assetId === assetId && slot.startAt === start
+      && slot.finishAt === start + bayCheckDurationMs && slot.lateMs === late * 1000,
+    `Expected ${description} to project ${assetId} at +${begin}s and ${late}s late`);
+  }
+  if (expectedSlots[0][1] === expectedSlots[1][1]) {
+    requireCheck(schedule.slots[0].bayId !== schedule.slots[1].bayId,
+      `Expected ${description} to use two distinct staffed bays`);
+  }
+}
+
+function verifyBayPlans(board, proof) {
+  const { bayPlans, run, inspections } = board;
+  const startAt = run.startAt;
+  requireCheck(Array.isArray(bayPlans) && bayPlans.length === bayCheckpoints.length,
+    'Expected three bay forecast checkpoints at 130, 145 and 170 event-seconds');
+  const [first, conflict, restored] = bayPlans;
+  const rawTopic = proof.closing.topic;
+  const inspectionTopic = proof.inspectionTopic;
+  const rawPositions = [];
+  const outputPositions = [];
+  for (const [index, [seconds, trigger]] of bayCheckpoints.entries()) {
+    const plan = bayPlans[index];
+    requireCheck(plan?.asOf === startAt + seconds * 1000 && plan.trigger === trigger
+      && plan.checkDurationMs === bayCheckDurationMs, `Expected the +${seconds}s ${trigger} bay forecast with a 150s duration`);
+    rawPositions.push(kafkaPosition(plan.raw, rawTopic, 'bay forecast raw record'));
+    requireCheck(typeof plan.id === 'string' && /^\d+:\d+$/.test(plan.id) && plan.id.startsWith(`${plan.raw.offset}:`),
+      'Expected the bay forecast ID to cite its raw position');
+    outputPositions.push(kafkaPosition(plan.output, inspectionTopic, 'bay forecast delivery'));
+    requireCheck(Array.isArray(plan.jobs) && plan.jobs.length === inspections.length,
+      'Expected each bay forecast to retain the two inspection jobs');
+    for (const row of inspections) {
+      const assetId = row.info.assetId;
+      const job = plan.jobs.find(job => job?.assetId === assetId);
+      const revised = index > 0 && assetId === 'A17';
+      const departureAt = index === 0 && assetId === 'A17' ? proof.revision.previousDepartureAt : row.info.departureAt;
+      requireCheck(job?.departureAt === departureAt
+        && (revised ? job.previousDepartureAt === proof.revision.previousDepartureAt && samePosition(job.scheduleRaw, proof.revision.raw)
+          : job.previousDepartureAt == null && job.scheduleRaw == null),
+      `Expected the ${assetId} bay job to cite its effective departure`);
+      requireCheck(samePosition(job.qualifiedRaw, row.first.qualifiedRaw),
+        `Expected the ${assetId} bay job to cite its original qualification`);
+    }
+    const reopened = index === 2;
+    const capacity = plan.capacity;
+    const bayCount = reopened ? 2 : 1;
+    requireCheck(capacity?.revision === bayCount && capacity.updatedAt === (reopened ? plan.asOf : startAt)
+      && Array.isArray(capacity.bays) && capacity.bays.length === bayCount
+      && capacity.bays.some(bay => bay?.bayId === 'bay-1' && bay.availableAt === startAt)
+      && (!reopened || capacity.bays.some(bay => bay?.bayId === 'bay-2' && bay.availableAt === plan.asOf)),
+    `Expected ${bayCount} staffed bay(s) at +${seconds}s`);
+    requireCheck(kafkaPosition(capacity.raw, rawTopic, 'staffed bay capacity source') < rawPositions[index],
+      'Expected the staffed bay capacity to precede its forecast clock');
+  }
+  const revisionOffset = offset(proof.revision.raw.offset, 'Invalid departure revision offset');
+  const reopenedOffset = offset(restored.capacity.raw.offset, 'Invalid restored capacity offset');
+  const warningOffset = offset(proof.warningRaw.offset, 'Invalid B04 raw offset');
+  requireCheck(samePosition(first.raw, proof.closing) && samePosition(first.capacity.raw, conflict.capacity.raw)
+    && rawPositions[0] < revisionOffset && revisionOffset < rawPositions[1]
+    && rawPositions[1] < warningOffset && warningOffset < reopenedOffset && reopenedOffset < rawPositions[2],
+  'Expected the bay forecast raw positions to follow qualification, dispatch revision and restored capacity in order');
+  const revisionOutput = offset(proof.revision.output.offset, 'Invalid derived departure revision offset');
+  const finishedOutput = run.progress.find(lane => lane.lane === 'inspection').output;
+  requireCheck(inspections.every(row => offset(row.first.output.offset, 'Invalid first inspection output offset') < outputPositions[0])
+    && outputPositions[0] < revisionOutput && revisionOutput < outputPositions[1] && outputPositions[1] < outputPositions[2]
+    && outputPositions[2] < offset(finishedOutput.offset, 'Invalid finished inspection output offset'),
+  'Expected each bay forecast to have a distinct, ordered derived Kafka receipt');
+  for (const key of ['recommended', 'originalOrder']) {
+    verifyBaySchedule(first[key], [['C11', 130, 0], ['A17', 280, 0]], startAt, first, 'the original timetable');
+  }
+  verifyBaySchedule(conflict.recommended, [['A17', 145, 0], ['C11', 295, 25]], startAt, conflict, 'A17 first');
+  verifyBaySchedule(conflict.originalOrder, [['C11', 145, 0], ['A17', 295, 85]], startAt, conflict, 'C11 first');
+  verifyBaySchedule(restored.recommended, [['A17', 170, 0], ['C11', 170, 0]], startAt, restored, 'the reopened bay forecast');
+  verifyBaySchedule(restored.originalOrder, [['C11', 170, 0], ['A17', 170, 0]], startAt, restored, 'the reopened bay with original order');
+  return bayPlans;
+}
+
+function observeBayPlan(board, observation) {
+  const plan = Array.isArray(board.bayPlans) ? board.bayPlans.at(-1) : null;
+  if (board.run.state === 'live' && plan?.id) {
+    const { response, ...forecast } = plan;
+    const witnessed = observation.get(plan.id);
+    if (witnessed) {
+      requireCheck(isDeepStrictEqual(forecast, witnessed), 'A witnessed bay forecast changed while live');
+    } else {
+      observation.set(plan.id, forecast);
+    }
+  }
+}
+
 function verifyFinishedBoard(board, { scenario, rawTopic }) {
   const { run, roster, inspections, warnings } = board;
   requireCheck(runId(run?.id) && run.state === 'finished'
@@ -140,7 +245,7 @@ function verifyFinishedBoard(board, { scenario, rawTopic }) {
   requireCheck(Array.isArray(inspections) && inspections.length === 2
     && inspections.map(row => row?.info?.assetId).sort().join(',') === 'A17,C11',
   'Expected exactly two inspection cases for C11 and A17');
-  const expectedOrder = scenario === 'reschedule' ? ['A17', 'C11'] : expectedCases;
+  const expectedOrder = scenario !== 'handover' ? ['A17', 'C11'] : expectedCases;
   const orderDescription = expectedOrder.join(' before ');
   const departureOrder = [...inspections].sort((a, b) => a.info.departureAt - b.info.departureAt);
   requireCheck(departureOrder.every((row, index) => row.info.assetId === expectedOrder[index]
@@ -193,7 +298,7 @@ function verifyFinishedBoard(board, { scenario, rawTopic }) {
   requireCheck(delivered < finishedPositions.get('warning'), 'B04 delivery must precede the finished warning clock');
 
   let revisionProof;
-  if (scenario === 'reschedule') {
+  if (scenario !== 'handover') {
     const [a17, c11] = departureOrder;
     const revision = a17.scheduleRevision;
     requireCheck(revision?.revision === 2 && revision.revisedAt === run.startAt + 145_000
@@ -268,6 +373,7 @@ export async function verifyLive(args = process.argv.slice(2), env = process.env
   let target = config.runId;
   let snapshot;
   const reschedule = config.scenario === 'reschedule' ? {} : null;
+  const liveBayPlans = config.scenario === 'bay-conflict' ? new Map() : null;
   let last = 'awaiting the board API';
   if (target) log(`Waiting for Kafka-backed run ${target} to finish.`);
   while (performance.now() < deadline) {
@@ -296,6 +402,27 @@ export async function verifyLive(args = process.argv.slice(2), env = process.env
             log(result.observedTransition
               ? 'Observed the unclaimed queue change from C11 → A17 to A17 → C11 with the same first qualification Kafka positions.'
               : 'Live queue transition was not observed.');
+          } else if (liveBayPlans) {
+            result.bayPlans = verifyBayPlans(board, result);
+            result.observedBayCheckpoints = result.bayPlans.filter(({ response, ...plan }) => {
+              const witnessed = liveBayPlans.get(plan.id);
+              if (witnessed) requireCheck(isDeepStrictEqual(plan, witnessed), 'A witnessed bay forecast changed in the archive');
+              return witnessed;
+            }).map(plan => (plan.asOf - run.startAt) / 1000);
+            log(`Verified Kafka-backed run ${result.id}. C11 and A17 qualified at 130 event-seconds.`);
+            log('+130s with one staffed bay: 0 projected misses.');
+            log('+145s after the departure moved: A17 first puts C11 25s late; C11 first puts A17 85s late.');
+            log('+170s after the second staffed bay became available: 0 projected misses.');
+            for (const plan of result.bayPlans) {
+              log(`Bay forecast +${(plan.asOf - run.startAt) / 1000}s: raw ${plan.raw.topic}/0 offset ${plan.raw.offset}; derived ${plan.output.topic}/0 offset ${plan.output.offset}.`);
+            }
+            const dispatch = result.revision.raw;
+            const restoredCapacity = result.bayPlans.at(-1).capacity.raw;
+            log(`A17 departure input: ${dispatch.topic}/0 offset ${dispatch.offset}.`);
+            log(`Second staffed bay input: ${restoredCapacity.topic}/0 offset ${restoredCapacity.offset}.`);
+            log(result.observedBayCheckpoints.length
+              ? `Verified all archived forecasts. Observed as the active live forecast: ${result.observedBayCheckpoints.join(', ')} event-seconds.`
+              : 'All archived forecasts verified. The verifier did not observe the checkpoints live.');
           } else {
             log(`Verified Kafka-backed run ${result.id}. Inspection order C11 → A17 at 130 event-seconds.`);
           }
@@ -306,6 +433,7 @@ export async function verifyLive(args = process.argv.slice(2), env = process.env
           return result;
         }
         if (reschedule) observeReschedule(board, reschedule, config.rawTopic);
+        if (liveBayPlans) observeBayPlan(board, liveBayPlans);
         if (run.state === 'delivery unconfirmed') {
           const present = lanes.filter(lane => run.progress?.some(item => item?.lane === lane));
           last = `run ${target} has unconfirmed delivery; observed lane receipts: ${present.join(', ') || 'none'}`;
@@ -326,6 +454,7 @@ export async function verifyLive(args = process.argv.slice(2), env = process.env
           if (board.run.state === 'finished') requireFreshReschedule(target, reschedule);
           observeReschedule(board, reschedule, config.rawTopic);
         }
+        if (liveBayPlans && board.run?.id === target) observeBayPlan(board, liveBayPlans);
         log(`Observed fresh run ${target}. Waiting for both delivery lanes to finish.`);
         last = `run ${target} still needs verification`;
         continue;

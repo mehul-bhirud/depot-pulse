@@ -3,9 +3,14 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 export const findings = ['Physical concern observed', 'Sensor/service explanation', 'No issue found', 'Inconclusive'];
-const coverageOutcomes = ['Telematics check requested', 'Manual inspection requested', 'Unable to verify'];
+const verifiedRecovery = 'Telemetry return verified';
+const coverageOutcomes = ['Telematics check requested', 'Manual inspection requested', 'Unable to verify', verifiedRecovery];
 const COVERAGE_GRACE_MS = 30_000;
 const MAX_RUN_MS = 20 * 60_000;
+const MAX_KAFKA_OFFSET = 9_223_372_036_854_775_807n;
+const BAY_CHECK_MS = 150_000;
+const bayTriggers = ['inspection', 'departure', 'capacity', 'clock'];
+const bayDecisions = ['Request another staffed bay', 'Ask dispatch to review departure', 'Hand off capacity conflict'];
 const validId = value => typeof value === 'string' && /^[\w.-]{1,80}$/.test(value);
 const validTime = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 const lanes = ['inspection', 'warning'];
@@ -13,7 +18,7 @@ const receiptKey = (asset, lane, rawOffset) => `${asset}/${lane}/${rawOffset}`;
 
 function validRecord(record) {
   return typeof record?.offset === 'string' && /^(0|[1-9]\d{0,18})$/.test(record.offset)
-    && BigInt(record.offset) <= 9_223_372_036_854_775_807n
+    && BigInt(record.offset) <= MAX_KAFKA_OFFSET
     && Number.isSafeInteger(record.partition) && record.partition >= 0
     && typeof record.topic === 'string' && !!record.topic
     && (record.kafkaTimestamp == null || validTime(record.kafkaTimestamp));
@@ -38,6 +43,92 @@ function validScheduleRevision(event) {
     && BigInt(revision.raw.offset) <= BigInt(raw.offset)
     && Object.keys(revision.raw).every(key => ['topic', 'partition', 'offset', 'kafkaTimestamp'].includes(key))
     && (!sameRecordLocation(revision.raw, raw) || revision.revisedAt === at);
+}
+
+function validFeedRecovery({ type, startAt, raw, payload }) {
+  const { firstAt, confirmedAt, firstRaw, confirmedRaw } = payload.feedRecovery ?? {};
+  return ['coverage', 'inspection'].includes(type)
+    && validTime(firstAt) && firstAt - startAt >= COVERAGE_GRACE_MS
+    && validTime(confirmedAt) && confirmedAt - firstAt >= 4000 && confirmedAt - startAt <= MAX_RUN_MS
+    && validTime(payload.lastAt) && payload.lastAt >= confirmedAt
+    && [firstRaw, confirmedRaw].every(record => validRecord(record)
+      && record.topic === raw.topic && record.partition === raw.partition)
+    && BigInt(firstRaw.offset) < BigInt(confirmedRaw.offset) && BigInt(confirmedRaw.offset) < BigInt(raw.offset);
+}
+
+function validBaySchedule(schedule, jobs, bays, asOf) {
+  if (!Array.isArray(schedule?.slots) || !Array.isArray(schedule.unscheduled)
+    || schedule.slots.length + schedule.unscheduled.length !== jobs.size) return false;
+
+  const assigned = new Set();
+  const intervals = new Map();
+  let lateCount = 0;
+  for (const slot of schedule.slots) {
+    const job = jobs.get(slot?.assetId);
+    const availableAt = bays.get(slot?.bayId);
+    if (job?.departureAt == null || availableAt === undefined || assigned.has(slot.assetId)
+      || !validTime(slot.startAt) || !validTime(slot.finishAt) || slot.startAt < Math.max(asOf, availableAt)
+      || slot.finishAt - slot.startAt !== BAY_CHECK_MS
+      || slot.lateMs !== Math.max(0, slot.finishAt - job.departureAt)) return false;
+    assigned.add(slot.assetId);
+    if (slot.lateMs > 0) lateCount++;
+    if (!intervals.has(slot.bayId)) intervals.set(slot.bayId, []);
+    intervals.get(slot.bayId).push(slot);
+  }
+  if (lateCount !== schedule.lateCount) return false;
+  for (const assetId of schedule.unscheduled) {
+    if (!jobs.has(assetId) || assigned.has(assetId)) return false;
+    assigned.add(assetId);
+  }
+  for (const slots of intervals.values()) {
+    slots.sort((a, b) => a.startAt - b.startAt);
+    if (slots.some((slot, index) => index > 0 && slots[index - 1].finishAt > slot.startAt)) return false;
+  }
+  return true;
+}
+
+function validBayPlan(event) {
+  const { at, lane, output, payload, raw, startAt, type } = event;
+  const plan = payload.bayPlan;
+  if (type !== 'progress' || lane !== 'inspection' || !plan || Array.isArray(plan)
+    || plan.asOf !== at || plan.asOf !== payload.clockAt || at - startAt > MAX_RUN_MS
+    || plan.checkDurationMs !== BAY_CHECK_MS || !bayTriggers.includes(plan.trigger)
+    || (output && (output.partition !== 0 || output.topic === raw.topic))) return false;
+
+  const { capacity, jobs } = plan;
+  const withinRaw = receipt => validRecord(receipt) && receipt.topic === raw.topic
+    && receipt.partition === raw.partition && BigInt(receipt.offset) <= BigInt(raw.offset);
+  if (!Number.isSafeInteger(capacity?.revision) || capacity.revision <= 0
+    || !validTime(capacity.updatedAt) || capacity.updatedAt < startAt || capacity.updatedAt > at
+    || !withinRaw(capacity.raw) || !Array.isArray(capacity.bays) || capacity.bays.length > 2
+    || !Array.isArray(jobs) || jobs.length > 30) return false;
+
+  const bays = new Map();
+  for (const bay of capacity.bays) {
+    if (!validId(bay?.bayId) || bays.has(bay.bayId) || !validTime(bay.availableAt)) return false;
+    bays.set(bay.bayId, bay.availableAt);
+  }
+  const byAsset = new Map();
+  for (const job of jobs) {
+    if (!validId(job?.assetId) || byAsset.has(job.assetId)
+      || (job.departureAt !== null && !validTime(job.departureAt))
+      || (job.previousDepartureAt !== null && !validTime(job.previousDepartureAt))
+      || !withinRaw(job.qualifiedRaw) || (job.scheduleRaw !== null && !withinRaw(job.scheduleRaw))) return false;
+    byAsset.set(job.assetId, job);
+  }
+  return validBaySchedule(plan.recommended, byAsset, bays, at)
+    && validBaySchedule(plan.originalOrder, byAsset, bays, at);
+}
+
+function hasBayConflict(plan) {
+  const { recommended, jobs } = plan;
+  const unscheduled = new Set(recommended.unscheduled);
+  return recommended.lateCount > 0 || jobs.some(job => job.departureAt != null && unscheduled.has(job.assetId));
+}
+
+function viewBayResponse(row) {
+  return row?.actor == null ? null
+    : { actor: row.actor, action: row.decision, reason: row.reason, recordedAt: row.recorded_at };
 }
 
 export class HttpError extends Error {
@@ -81,8 +172,14 @@ function validateEvent(event) {
     || (type === 'inspection' && (!payload.first || !payload.latest)))) {
     throw new HttpError(400, 'Invalid inspection snapshot');
   }
+  if (Object.hasOwn(payload, 'bayPlan') && !validBayPlan(event)) {
+    throw new HttpError(400, 'Invalid bay plan checkpoint');
+  }
   if (Object.hasOwn(payload, 'scheduleRevision') && !validScheduleRevision(event)) {
     throw new HttpError(400, 'Invalid schedule revision');
+  }
+  if (Object.hasOwn(payload, 'feedRecovery') && !validFeedRecovery(event)) {
+    throw new HttpError(400, 'Invalid feed recovery evidence');
   }
 }
 
@@ -132,7 +229,17 @@ function dataQuality(store, runId) {
 function project(store, now, runId) {
   const runs = store.prepare('SELECT id, start_at FROM runs ORDER BY start_at DESC, id DESC').all();
   const run = runId === undefined ? runs[0] : runs.find(item => item.id === runId);
-  if (!run) return { run: null, runs, inspections: [], warnings: [], roster: [] };
+  if (!run) return { run: null, runs, inspections: [], warnings: [], roster: [], bayPlans: [] };
+  const bayPlans = store.prepare(`
+    SELECT CAST(plan.raw_offset AS TEXT) AS offset, plan.sub_index, plan.body, plan.raw, plan.output,
+      response.actor, response.decision, response.reason, response.recorded_at
+    FROM bay_plan_checkpoints AS plan
+    LEFT JOIN bay_plan_responses AS response USING (run, raw_offset, sub_index)
+    WHERE plan.run = ? ORDER BY plan.raw_offset, plan.sub_index
+  `).all(run.id).map(row => ({
+    ...JSON.parse(row.body), id: row.offset + ':' + row.sub_index, raw: JSON.parse(row.raw),
+    output: row.output === null ? null : JSON.parse(row.output), response: viewBayResponse(row),
+  }));
   const records = store.prepare('SELECT asset, lane, kind, body, received FROM projection WHERE run = ?').all(run.id);
   const actions = new Map(store.prepare('SELECT * FROM actions WHERE run = ?').all(run.id).map(row => [row.asset, row]));
   const followups = new Map(store.prepare('SELECT * FROM coverage_followups WHERE run = ?').all(run.id)
@@ -205,7 +312,7 @@ function project(store, now, runId) {
   return {
     run: { id: run.id, startAt: run.start_at, clockAt, state, progress,
       depot: progress[0]?.depot ?? 'Fleet depot', quality: dataQuality(store, run.id) },
-    runs, inspections, warnings, roster,
+    runs, inspections, warnings, roster, bayPlans,
   };
 }
 
@@ -238,6 +345,16 @@ export function createStore(databasePath, now = Date.now) {
       run TEXT, asset TEXT, owner TEXT, claimed_at INTEGER, finding TEXT, finding_by TEXT,
       found_at INTEGER, ack_by TEXT, ack_at INTEGER, PRIMARY KEY (run, asset)
     );
+    CREATE TABLE IF NOT EXISTS bay_plan_checkpoints (
+      run TEXT NOT NULL, raw_offset INTEGER NOT NULL, sub_index INTEGER NOT NULL,
+      body TEXT NOT NULL, raw TEXT NOT NULL, output TEXT,
+      PRIMARY KEY (run, raw_offset, sub_index)
+    );
+    CREATE TABLE IF NOT EXISTS bay_plan_responses (
+      run TEXT NOT NULL, raw_offset INTEGER NOT NULL, sub_index INTEGER NOT NULL,
+      actor TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT NOT NULL, recorded_at INTEGER NOT NULL,
+      PRIMARY KEY (run, raw_offset, sub_index)
+    );
     CREATE TABLE IF NOT EXISTS coverage_followups (
       run TEXT, asset TEXT, owner TEXT NOT NULL, claimed_at INTEGER NOT NULL, outcome TEXT,
       completed_at INTEGER, completed_by TEXT, evidence TEXT NOT NULL, PRIMARY KEY (run, asset)
@@ -257,6 +374,14 @@ export function createStore(databasePath, now = Date.now) {
   const putRevisionReceipt = db.prepare(`INSERT OR IGNORE INTO schedule_revision_deliveries
     (run, asset, raw_topic, raw_partition, raw_offset, revision, body, received, output)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const putBayPlan = db.prepare(`INSERT OR IGNORE INTO bay_plan_checkpoints
+    (run, raw_offset, sub_index, body, raw, output) VALUES (?, ?, ?, ?, ?, ?)`);
+  const getBayPlan = db.prepare(`SELECT body FROM bay_plan_checkpoints
+    WHERE run = ? AND raw_offset = ? AND sub_index = ?`);
+  const getBayResponse = db.prepare(`SELECT actor, decision, reason, recorded_at FROM bay_plan_responses
+    WHERE run = ? AND raw_offset = ? AND sub_index = ?`);
+  const putBayResponse = db.prepare(`INSERT INTO bay_plan_responses
+    (run, raw_offset, sub_index, actor, decision, reason, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   const getRun = db.prepare('SELECT start_at FROM runs WHERE id = ?');
   const getAction = db.prepare('SELECT * FROM actions WHERE run = ? AND asset = ?');
   const getProjection = db.prepare('SELECT kind, body FROM projection WHERE run = ? AND asset = ? AND lane = ?');
@@ -284,6 +409,30 @@ export function createStore(databasePath, now = Date.now) {
       throw error;
     }
   }
+  function recordBayResponse(input, actor) {
+    const { planId, runId, decision } = input;
+    const reason = typeof input.reason === 'string' ? input.reason.replace(/[\r\n\t]+/g, ' ').trim() : '';
+    const position = typeof planId === 'string' && /^(0|[1-9]\d{0,18}):(0|[1-9]\d{0,3})$/.exec(planId);
+    if (!validId(runId) || !actor || actor.length > 60 || !position || BigInt(position[1]) > MAX_KAFKA_OFFSET
+      || Number(position[2]) > 1000 || !bayDecisions.includes(decision) || !reason || reason.length > 240) {
+      throw new HttpError(400, 'Invalid bay response');
+    }
+    const key = [runId, BigInt(position[1]), Number(position[2])];
+    return transaction(() => {
+      const checkpoint = getBayPlan.get(...key);
+      if (!checkpoint) throw new HttpError(404, 'Bay plan checkpoint unavailable');
+      if (!hasBayConflict(JSON.parse(checkpoint.body))) throw new HttpError(409, 'Checkpoint has no capacity conflict');
+      const existing = viewBayResponse(getBayResponse.get(...key));
+      if (existing) {
+        if (existing.actor === actor && existing.action === decision && existing.reason === reason) return existing;
+        throw new HttpError(409, 'This capacity conflict already has a response');
+      }
+      const recordedAt = now();
+      putBayResponse.run(...key, actor, decision, reason, recordedAt);
+      return { actor, action: decision, reason, recordedAt };
+    });
+  }
+
   return {
     ingest(event) {
       validateEvent(event);
@@ -304,14 +453,31 @@ export function createStore(databasePath, now = Date.now) {
         if (carriesNewEvidence(event)) {
           putReceipt.run(event.runId, event.assetId, event.lane, offset, receivedAt, output);
         }
-        return Number(putProjection.run(event.runId, event.assetId ?? '', event.lane, event.type,
-          offset, event.index, JSON.stringify(event), receivedAt).changes) > 0;
+        const plan = event.payload.bayPlan;
+        let checkpointAdded = false;
+        if (plan) {
+          const prior = getProjection.get(event.runId, '', 'inspection');
+          if (prior) {
+            const progress = JSON.parse(prior.body);
+            if (progress.raw.topic !== event.raw.topic) return false;
+            if (progress.payload.status === 'finished' && (event.at > progress.at
+              || offset > BigInt(progress.raw.offset)
+              || (offset === BigInt(progress.raw.offset) && event.index >= progress.index
+                && (event.index > progress.index || event.payload.status !== 'finished')))) return false;
+          }
+          checkpointAdded = putBayPlan.run(event.runId, offset, event.index, JSON.stringify(plan),
+            JSON.stringify(event.raw), output).changes > 0;
+        }
+        const projectionChanged = putProjection.run(event.runId, event.assetId ?? '', event.lane, event.type,
+          offset, event.index, JSON.stringify(event), receivedAt).changes > 0;
+        return projectionChanged || checkpointAdded;
       });
     },
     board(runId) { return project(db, now(), runId); },
     act(input) {
       const { runId, assetId, action, finding, outcome } = input ?? {};
       const actor = typeof input?.actor === 'string' ? input.actor.trim() : '';
+      if (action === 'record-bay-response') return recordBayResponse(input, actor);
       if (!validId(runId) || !validId(assetId) || !actor || actor.length > 60
         || !['claim', 'finding', 'acknowledge', 'claim-coverage', 'finish-coverage'].includes(action)
         || (action === 'finding' && !findings.includes(finding))
@@ -334,9 +500,16 @@ export function createStore(databasePath, now = Date.now) {
             const { payload, raw, output, at } = snapshot;
             const evidence = { feed: payload.feed, sourceClockAt: at, raw, output: output ?? null };
             claimFollowup.run(runId, assetId, actor, now(), JSON.stringify(evidence));
-          } else if (!(existing?.outcome === outcome && existing.completed_by === actor)
-            && !finishFollowup.run(outcome, actor, now(), runId, assetId, actor).changes) {
-            throw new HttpError(409, 'Only the owner can record one coverage outcome');
+          } else if (!(existing?.outcome === outcome && existing.completed_by === actor)) {
+            if (outcome === verifiedRecovery) {
+              const { payload } = JSON.parse(projection.body);
+              if (!payload.feedRecovery || payload.feed !== 'current') {
+                throw new HttpError(409, 'Confirmed recovery and a current feed are required');
+              }
+            }
+            if (!finishFollowup.run(outcome, actor, now(), runId, assetId, actor).changes) {
+              throw new HttpError(409, 'Only the owner can record one coverage outcome');
+            }
           }
           return viewCoverageFollowup(getFollowup.get(runId, assetId));
         }

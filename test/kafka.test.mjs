@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { verifyLive } from '../scripts/verify-live.mjs';
 import { createApp } from '../src/server.mjs';
 
 const broker = process.env.COOLING_TEST_KAFKA;
@@ -16,10 +17,29 @@ async function waitFor(callback, deadline = Date.now() + 20000) {
   throw new Error('Timed out waiting for the local Kafka smoke test');
 }
 
+async function readKafkaReceipts(kafka, groupId, positions) {
+  const key = ({ topic, partition, offset }) => `${topic}/${partition}/${offset}`;
+  const remaining = new Set(positions.map(key));
+  const receipts = new Map();
+  const reader = kafka.consumer({ groupId });
+  try {
+    await reader.connect();
+    await reader.subscribe({ topics: [...new Set(positions.map(position => position.topic))], fromBeginning: true });
+    await reader.run({ autoCommit: false, eachMessage: async ({ topic, partition, message }) => {
+      const identity = key({ topic, partition, offset: message.offset });
+      if (remaining.delete(identity)) receipts.set(identity, JSON.parse(message.value.toString()));
+    } });
+    await waitFor(() => remaining.size === 0);
+    return position => receipts.get(key(position));
+  } finally {
+    await reader.disconnect();
+  }
+}
+
 test('two-partition Kafka topics isolate the live pipeline on partition zero', {
   skip: broker ? false : 'Set COOLING_TEST_KAFKA to a disposable loopback Kafka endpoint',
   timeout: 60000,
-}, async () => {
+}, async t => {
   assert.match(broker, /^(127\.0\.0\.1|localhost):\d+$/, 'Integration test only accepts a loopback Kafka endpoint');
   const { default: { Kafka, logLevel } } = await import('kafkajs');
   const { runPipeline } = await import('../src/pipeline.mjs');
@@ -169,6 +189,121 @@ test('two-partition Kafka topics isolate the live pipeline on partition zero', {
       total: 2, byReason: { 'Abrupt level change': 1, 'Conflicting observation ID': 1 }, byAsset: { A17: 1, B04: 1 },
     });
     assert.deepEqual(coverage.runs.map(({ id }) => id), [coverage.run.id, board.run.id]);
+
+    await runPipeline('input', { ...env, SCENARIO: 'bay-conflict' });
+    const planner = await waitFor(async () => {
+      if (pipelineError) throw pipelineError;
+      const response = await fetch(base + '/api/board');
+      assert.equal(response.status, 200);
+      const projection = await response.json();
+      return projection.run?.id !== coverage.run.id && projection.run?.state === 'finished' ? projection : null;
+    });
+    const proof = await verifyLive([planner.run.id], {
+      BOARD_URL: base, APP_TOKEN: token, VERIFY_RAW_TOPIC: env.RAW_TOPIC, VERIFY_SCENARIO: 'bay-conflict',
+    }, () => {});
+    assert.deepEqual(proof.bayPlans, planner.bayPlans);
+    const receipt = await readKafkaReceipts(kafka, `${prefix}-audit`, planner.bayPlans.flatMap(plan => [
+      plan.raw, plan.output, plan.capacity.raw, ...plan.jobs.map(job => job.scheduleRaw).filter(Boolean),
+    ]));
+    for (const { id, raw, output, response, ...payload } of planner.bayPlans) {
+      assert.equal(receipt(raw).type, 'clock');
+      assert.equal(receipt(raw).runId, planner.run.id);
+      assert.equal(receipt(raw).at, payload.asOf);
+      const derived = receipt(output);
+      assert.equal(derived.type, 'progress');
+      assert.equal(derived.lane, 'inspection');
+      assert.equal(derived.runId, planner.run.id);
+      assert.deepEqual(derived.raw, raw);
+      assert.equal(id, `${raw.offset}:${derived.index}`);
+      assert.deepEqual(derived.payload.bayPlan, payload);
+      const capacity = receipt(payload.capacity.raw);
+      assert.equal(capacity.type, 'bay-capacity');
+      assert.equal(capacity.runId, planner.run.id);
+      assert.equal(capacity.at, payload.capacity.updatedAt);
+      assert.equal(capacity.revision, payload.capacity.revision);
+      assert.deepEqual(capacity.bays, payload.capacity.bays);
+      for (const job of payload.jobs.filter(job => job.scheduleRaw)) {
+        const update = receipt(job.scheduleRaw);
+        assert.equal(update.type, 'schedule');
+        assert.equal(update.runId, planner.run.id);
+        assert.equal(update.assetId, job.assetId);
+        assert.equal(update.departureAt, job.departureAt);
+      }
+      const seconds = (payload.asOf - planner.run.startAt) / 1000;
+      const misses = payload.recommended.lateCount;
+      t.diagnostic(`+${seconds}s forecast ${raw.topic}/0@${raw.offset} → ${output.topic}/0@${output.offset}; projected deadline misses = ${misses}.`);
+    }
+
+    const recoveryActor = 'Recovery operator';
+    const recoveryRow = board => board.roster.find(row => row.info.assetId === 'E03');
+    const getRecoveryBoard = async () => {
+      if (pipelineError) throw pipelineError;
+      const response = await fetch(base + '/api/board');
+      assert.equal(response.status, 200);
+      const current = await response.json();
+      return current.run?.id !== planner.run.id ? current : null;
+    };
+    const postCoverage = async (runId, action, extra) => {
+      const response = await fetch(base + '/api/actions', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId, assetId: 'E03', action, actor: recoveryActor, ...extra }),
+      });
+      assert.equal(response.status, 200);
+    };
+    const claimAndObserveRecovery = async () => {
+      const silent = await waitFor(async () => {
+        const current = await getRecoveryBoard();
+        return current && recoveryRow(current)?.coverageFollowupEligible ? current : null;
+      });
+      assert.equal(recoveryRow(silent).feed, 'silent');
+      assert.ok(silent.run.clockAt - silent.run.startAt < 60_000);
+      await postCoverage(silent.run.id, 'claim-coverage');
+      const returned = await waitFor(async () => {
+        const current = await getRecoveryBoard();
+        return current && recoveryRow(current)?.feedRecovery ? current : null;
+      });
+      const e03 = recoveryRow(returned);
+      assert.equal(returned.run.id, silent.run.id);
+      assert.equal(e03.feed, 'current');
+      assert.equal(e03.level, 'collecting');
+      assert.equal(e03.validBins, 0);
+      assert.equal(e03.coverageFollowup.owner, recoveryActor);
+      assert.equal(e03.coverageFollowup.outcome, null);
+    };
+    await Promise.all([
+      runPipeline('input', { ...env, SCENARIO: 'coverage-recovery', PACE_MS: '45' }, controllers[0].signal),
+      claimAndObserveRecovery(),
+    ]);
+    const recovery = await waitFor(async () => {
+      const current = await getRecoveryBoard();
+      return current?.run?.state === 'finished' ? current : null;
+    });
+    const e03 = recoveryRow(recovery);
+    assert.equal(e03.feed, 'current');
+    assert.equal(e03.validBins, 4);
+    assert.equal(e03.level, 'evaluated');
+    assert.equal(e03.coverageFollowup.owner, recoveryActor);
+    assert.equal(e03.coverageFollowup.outcome, null);
+    assert.deepEqual(recovery.warnings.map(row => [row.assetId, row.code, row.firstAt - recovery.run.startAt]),
+      board.warnings.map(row => [row.assetId, row.code, row.firstAt - board.run.startAt]));
+    const { firstAt, confirmedAt, firstRaw, confirmedRaw } = e03.feedRecovery;
+    assert.equal(firstAt - recovery.run.startAt, 60_000);
+    assert.equal(confirmedAt - recovery.run.startAt, 64_000);
+    const recoveryReceipt = await readKafkaReceipts(kafka, `${prefix}-recovery-audit`, [firstRaw, confirmedRaw]);
+    for (const [position, at] of [[firstRaw, firstAt], [confirmedRaw, confirmedAt]]) {
+      const input = recoveryReceipt(position);
+      assert.equal(input.type, 'reading');
+      assert.equal(input.runId, recovery.run.id);
+      assert.equal(input.assetId, 'E03');
+      assert.equal(input.at, at);
+      assert.equal(input.observed, true);
+      assert.equal(typeof input.levelPct, 'number');
+    }
+    await postCoverage(recovery.run.id, 'finish-coverage', { outcome: 'Telemetry return verified' });
+    const closed = await getRecoveryBoard();
+    assert.deepEqual(recoveryRow(closed).feedRecovery, e03.feedRecovery);
+    assert.equal(recoveryRow(closed).coverageFollowup.outcome, 'Telemetry return verified');
+    t.diagnostic(`E03 first fresh reading ${firstRaw.topic}/0@${firstRaw.offset} at +60s; confirmed @${confirmedRaw.offset} at +64s. Four bins settled and the operator closed the follow-up explicitly.`);
   } finally {
     controllers.forEach((controller) => controller.abort());
     await Promise.allSettled(tasks);

@@ -14,7 +14,7 @@ const auth = 'Basic ' + Buffer.from(`judge:${token}`).toString('base64');
 
 function fixtureBoard(id, { variant = 'handover', throughSeconds = Infinity } = {}) {
   const transformer = createTransform();
-  const store = createStore(':memory:', () => startAt + 191_000);
+  const store = createStore(':memory:', () => startAt + Math.min(191_000, throughSeconds * 1000));
   const positions = { inspection: 0, warning: 0 };
   try {
     for (const [offset, event] of scenario({ runId: id, startAt, variant }).entries()) {
@@ -33,6 +33,10 @@ function fixtureBoard(id, { variant = 'handover', throughSeconds = Infinity } = 
 
 function rescheduled(id, throughSeconds) {
   return fixtureBoard(id, { variant: 'reschedule', throughSeconds });
+}
+
+function bayForecastBoard(id, throughSeconds) {
+  return fixtureBoard(id, { variant: 'bay-conflict', throughSeconds });
 }
 
 async function endpoint(t, reply) {
@@ -86,6 +90,68 @@ test('verifies a finished reschedule run without implying the live transition wa
   assert.match(report, /B04 P0217 at 160 event-seconds/);
   assert.match(report, /Both delivery lanes finished/);
   assert.doesNotMatch(report, new RegExp(token));
+});
+
+test('verifies the archived bay forecasts and reports the two projections at the same source time', async t => {
+  const board = bayForecastBoard('bay-finished');
+  const { env } = await endpoint(t, () => [200, board]);
+  const messages = [];
+  const proof = await verifyLive([board.run.id], { ...env, VERIFY_SCENARIO: 'bay-conflict' },
+    message => messages.push(message));
+  assert.equal(proof.id, board.run.id);
+  assert.deepEqual(proof.bayPlans, board.bayPlans);
+  assert.deepEqual(proof.observedBayCheckpoints, []);
+  const report = messages.join('\n');
+  assert.match(report, /130.+0 projected misses/);
+  assert.match(report, /145.+C11.+25s.+A17.+85s/);
+  assert.match(report, /170.+0 projected misses/);
+  assert.match(report, /archived forecasts verified/);
+  const dispatch = board.inspections.find(row => row.info.assetId === 'A17').scheduleRevision.raw;
+  const capacity = board.bayPlans[2].capacity.raw;
+  assert.ok(report.includes(`A17 departure input: ${dispatch.topic}/0 offset ${dispatch.offset}.`));
+  assert.ok(report.includes(`Second staffed bay input: ${capacity.topic}/0 offset ${capacity.offset}.`));
+  assert.match(report, /B04 P0217 at 160 event-seconds/);
+});
+
+test('records only those bay forecasts that were the latest checkpoint during a live poll', async t => {
+  const baseline = fixtureBoard('old-handover');
+  const id = 'bay-fresh';
+  const first = bayForecastBoard(id, 140);
+  const reopen = bayForecastBoard(id, 175);
+  const finished = bayForecastBoard(id);
+  const { env } = await endpoint(t, (_, count) => [200, [baseline, first, reopen, finished][count - 1]]);
+  const proof = await verifyLive([], { ...env, VERIFY_SCENARIO: 'bay-conflict' }, () => {});
+  assert.deepEqual(proof.observedBayCheckpoints, [130, 170]);
+});
+
+test('rejects a bay forecast replaced under the same checkpoint while live', async t => {
+  const id = 'bay-replaced';
+  const live = bayForecastBoard(id, 135);
+  const changed = bayForecastBoard(id, 140);
+  live.bayPlans[0].jobs[0].departureAt += 1000;
+  const finished = bayForecastBoard(id);
+  const { env } = await endpoint(t, (_, count) => [200, [live, changed, finished][count - 1]]);
+  await assert.rejects(verifyLive([id], { ...env, VERIFY_SCENARIO: 'bay-conflict' }, () => {}),
+    /A witnessed bay forecast changed while live/);
+});
+
+test('rejects bay forecasts with incorrect estimates or invalid Kafka lineage', async t => {
+  const cases = [
+    ['missing conflict', plans => plans.splice(1, 1), /three bay forecast checkpoints/],
+    ['incorrect projection', plans => { plans[1].originalOrder.slots[1].lateMs = 84_000; }, /85s late/],
+    ['duplicate raw and ID', plans => { plans[1].raw = plans[0].raw; plans[1].id = plans[0].id; }, /bay forecast raw positions/],
+    ['overwritten qualification', plans => { plans[2].jobs[1].qualifiedRaw = plans[1].raw; }, /original qualification/],
+    ['wrong output partition', plans => { plans[2].output.partition = 1; }, /bay forecast delivery must cite/],
+    ['second job in same bay', plans => { plans[2].recommended.slots[1].bayId = 'bay-1'; }, /two distinct staffed bays/],
+  ];
+  for (const [name, mutate, message] of cases) {
+    await t.test(name, async t => {
+      const board = bayForecastBoard('bay-invalid');
+      mutate(board.bayPlans);
+      const { env } = await endpoint(t, () => [200, board]);
+      await assert.rejects(verifyLive([board.run.id], { ...env, VERIFY_SCENARIO: 'bay-conflict' }, () => {}), message);
+    });
+  }
 });
 
 test('observes the fresh unclaimed queue change and checks original Kafka positions', async t => {
