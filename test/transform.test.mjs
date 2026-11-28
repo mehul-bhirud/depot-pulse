@@ -12,8 +12,9 @@ function run(records = []) {
   const output = [];
   let offset = 0;
 
-  function accept(event) {
+  function accept(event, kafkaTimestamp) {
     const provenance = { offset: String(offset++), partition: 0, topic };
+    if (kafkaTimestamp !== undefined) provenance.kafkaTimestamp = kafkaTimestamp;
     const emitted = transform.process(event, provenance);
     output.push(...emitted);
     return { provenance, emitted };
@@ -156,4 +157,95 @@ test('a cold start with trailing observations refuses to reconstruct the prior r
   const history = run(demo().filter((event) => event.type !== 'start'));
   assert.equal(firstInspections(history).size, 0);
   assert.equal(history.byType('warning').length, 0);
+});
+
+function departureRevision(overrides = {}) {
+  return { type: 'schedule', runId, seq: 1000, at: at(150), assetId: 'A17',
+    revision: 2, departureAt: at(360), source: 'Simulated dispatch', ...overrides };
+}
+
+test('a departure revision emits an inspection with durable provenance and the original proof', () => {
+  const history = run(inputThrough(145));
+  const before = history.byType('inspection').filter((event) => event.assetId === 'A17').at(-1);
+  const saved = structuredClone(before.payload);
+  const { emitted, provenance } = history.accept(departureRevision(), at(5));
+  assert.equal(emitted.length, 1);
+  const [revision] = emitted;
+  assert.equal(revision.lane, 'inspection');
+  assert.equal(revision.type, 'inspection');
+  assert.equal(revision.assetId, 'A17');
+  assert.equal(revision.runId, runId);
+  assert.equal(revision.at, at(150));
+  assert.equal(revision.payload.feed, 'current', 'feed reflects the most recent clock pulse at 145s');
+  assert.equal(revision.payload.info.departureAt, at(360));
+  assert.deepEqual(revision.payload.first, saved.first);
+  assert.deepEqual(revision.payload.latest, saved.latest);
+  assert.deepEqual(before.payload, saved);
+  assert.deepEqual(revision.payload.scheduleRevision, {
+    revision: 2, previousDepartureAt: at(600), departureAt: at(360), revisedAt: at(150),
+    source: 'Simulated dispatch', raw: provenance,
+  });
+  assert.deepEqual(revision.raw, provenance);
+
+  const clock = inputThrough(155).find((event) => event.type === 'clock' && event.at === at(155));
+  const later = history.accept(clock).emitted.find((event) => event.assetId === 'A17');
+  assert.equal(later.payload.info.departureAt, at(360));
+  assert.deepEqual(later.payload.scheduleRevision, revision.payload.scheduleRevision);
+  assert.deepEqual(later.payload.first, saved.first);
+  assert.deepEqual(later.payload.latest, saved.latest);
+});
+
+test('malformed departure revisions leave the prior schedule available for a valid update', () => {
+  const history = run(inputThrough(145));
+  for (const invalid of [
+    { runId: 'other-run' }, { assetId: 'missing' }, { at: -1 }, { at: at(-1) },
+    { departureAt: null }, { departureAt: 8_640_000_000_000_001 }, { departureAt: at(360) + 0.5 },
+    { revision: '2' }, { revision: 0 }, { revision: Number.MAX_SAFE_INTEGER + 1 },
+    { source: '' }, { source: '   ' }, { source: 2 }, { source: 'x'.repeat(81) },
+  ]) {
+    assert.deepEqual(history.accept(departureRevision(invalid)).emitted, [], JSON.stringify(invalid));
+  }
+  const [revision] = history.accept(departureRevision()).emitted;
+  assert.equal(revision?.payload.scheduleRevision.previousDepartureAt, at(600));
+});
+
+test('stale revisions raise one notice per version and duplicate current revisions emit nothing', () => {
+  const history = run(inputThrough(150));
+  const first = departureRevision();
+  assert.equal(history.accept(first).emitted.length, 1);
+  assert.deepEqual(history.accept(first).emitted, []);
+  assert.deepEqual(history.accept({ ...first, seq: 1001, departureAt: at(710) }).emitted, []);
+
+  const stale = departureRevision({ seq: 1002, revision: 1, departureAt: at(600) });
+  const notices = history.accept(stale).emitted;
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].type, 'notice');
+  assert.deepEqual(notices[0].payload, { reason: 'Stale departure revision' });
+  assert.deepEqual(history.accept(stale).emitted, []);
+  assert.deepEqual(history.accept({ ...stale, seq: 1003 }).emitted, []);
+
+  const next = departureRevision({ seq: 1004, revision: 4, departureAt: at(390) });
+  const [updated] = history.accept(next).emitted;
+  assert.equal(updated?.payload.scheduleRevision.previousDepartureAt, at(360));
+  assert.equal(updated.payload.info.departureAt, at(390));
+  assert.deepEqual(history.accept(stale).emitted, []);
+  assert.deepEqual(history.accept(first).emitted, []);
+  const missed = departureRevision({ seq: 1005, revision: 3 });
+  assert.equal(history.accept(missed).emitted[0]?.type, 'notice');
+  assert.deepEqual(history.accept(missed).emitted, []);
+});
+
+test('departure revision ordering is independent across assets and runs', () => {
+  const history = run(inputThrough(150));
+  assert.equal(history.accept(departureRevision()).emitted[0]?.type, 'inspection');
+  const otherAsset = departureRevision({ seq: 1001, assetId: 'E03', revision: 1 });
+  assert.equal(history.accept(otherAsset).emitted[0]?.type, 'coverage');
+
+  const newRunId = 'next-run';
+  const newStartAt = at(160);
+  history.accept(demo({ runId: newRunId, startAt: newStartAt })[0]);
+  const newRun = departureRevision({ runId: newRunId, at: newStartAt, seq: 1, revision: 1 });
+  const [updated] = history.accept(newRun).emitted;
+  assert.equal(updated?.type, 'coverage');
+  assert.equal(updated.payload.scheduleRevision.previousDepartureAt, newStartAt + 600_000);
 });

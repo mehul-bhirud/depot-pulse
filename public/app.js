@@ -10,6 +10,7 @@ const age = (later, earlier, scheduled = false) => {
   if (earlier == null || later == null) return '—';
   if (scheduled && later < earlier) return 'after scheduled time';
   const seconds = Math.max(0, Math.floor((later - earlier) / 1000));
+  if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m ${seconds % 60}s`;
   return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
 };
 const coverageNames = {
@@ -17,20 +18,42 @@ const coverageNames = {
   evaluated: 'No qualifying trend observed', collecting: 'Collecting running samples',
 };
 const findingTypes = ['Physical concern observed', 'Sensor/service explanation', 'No issue found', 'Inconclusive'];
+const coverageOutcomes = ['Telematics check requested', 'Manual inspection requested', 'Unable to verify'];
 let selected = '';
+let selectedRun = '';
 let pendingTruck = '';
 let pendingRun = '';
 let evidenceView = 'first';
+let activeBin = null;
+let rosterFilter = 'all';
 let board;
 let loadNumber = 0;
 let working = false;
 let viewChanging = false;
-const priorMarkup = new Map();
+const priorMarkup = new WeakMap();
 
 function updateHtml(id, html) {
-  if (priorMarkup.get(id) === html) return;
-  el(id).innerHTML = html;
-  priorMarkup.set(id, html);
+  const container = el(id);
+  if (priorMarkup.get(container) === html) return false;
+  const focused = document.activeElement;
+  const focusKey = container.contains(focused) && focused.dataset.focusKey;
+  const scrollLeft = container.querySelector(':scope > .table-scroll')?.scrollLeft;
+  container.innerHTML = html;
+  priorMarkup.set(container, html);
+  if (scrollLeft) {
+    const viewport = container.querySelector(':scope > .table-scroll');
+    if (viewport) viewport.scrollLeft = scrollLeft;
+  }
+  if (focusKey) {
+    [...container.querySelectorAll('[data-focus-key]')].find(control => control.dataset.focusKey === focusKey)
+      ?.focus({ preventScroll: true });
+  }
+  return true;
+}
+
+function updateText(id, value) {
+  const element = el(id);
+  if (element.textContent !== String(value)) element.textContent = value;
 }
 
 function feedback(message) {
@@ -43,16 +66,46 @@ function table(headers, rows) {
     `<th scope="col">${escapeHtml(header)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }
 
-function departure(row, now) {
-  const at = row.info.departureAt;
-  if (at == null) return 'Unknown';
-  return `${clock(at)}${at <= now ? '<small>Scheduled time passed · departure unconfirmed</small>'
-    : `<small>In ${age(at, now)}</small>`}`;
+function departureAxis(run, inspections) {
+  const scheduled = inspections.map(row => row.info.departureAt).filter(Number.isFinite);
+  if (!scheduled.length) return undefined;
+  const minute = 60_000;
+  const latest = Math.max(run.clockAt, ...scheduled);
+  const end = Math.max(run.startAt + 10 * minute, Math.ceil(latest / minute) * minute);
+  return { start: run.startAt, end, source: run.clockAt };
 }
 
-function summaryCard(label, value, detail, accent = '') {
-  return `<div class="summary-card ${accent}"><span>${label}</span>
-    <strong>${escapeHtml(value)}</strong><small>${escapeHtml(detail)}</small></div>`;
+function departure(row, axis) {
+  const at = row.info.departureAt;
+  if (!Number.isFinite(at)) return 'Unknown';
+  const { start, end, source } = axis;
+  const elapsed = at <= source;
+  const position = value => `${Math.max(0, Math.min(100, (value - start) / (end - start) * 100)).toFixed(2)}%`;
+  const revision = row.scheduleRevision;
+  return `${clock(at)}${elapsed ? '<small>Scheduled time passed · departure unconfirmed</small>'
+    : `<small>In ${age(at, source)}</small>`}
+    ${revision ? `<small class="revised-time">Was ${scheduledTime(revision.previousDepartureAt)}</small>` : ''}
+    <span class="departure-track${elapsed ? ' is-elapsed' : ''}" aria-hidden="true"
+      data-source-position="${position(source)}" data-scheduled-position="${position(at)}"></span>`;
+}
+
+function selectInspection(runId, assetId) {
+  if (runId === selectedRun && assetId === selected) return;
+  selectedRun = runId;
+  selected = assetId;
+  evidenceView = 'first';
+  activeBin = null;
+}
+
+function nextInspection() {
+  return board.inspections.find(row => !row.finding && !row.owner && row.info.departureAt > board.run?.clockAt);
+}
+
+function jumpTo(id) {
+  const heading = el(id);
+  heading.focus({ preventScroll: true });
+  heading.scrollIntoView({ block: 'start',
+    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
 }
 
 function provenance(raw) {
@@ -78,21 +131,46 @@ function reportTimestamp(value) {
   return Number.isFinite(value) ? `${clock(value)} IST (${new Date(value).toISOString()})` : 'Unavailable';
 }
 
+function scheduledTime(value) {
+  return Number.isFinite(value) ? `${clock(value)} IST` : 'unscheduled';
+}
+
 function downloadHandoff() {
   if (!board?.run) return;
   const { run, inspections, warnings, roster } = board;
   // Keep names as single lines because the report may be handed to another person.
   const line = value => String(value ?? '').replace(/[\r\n\t]/g, ' ');
+  const inspectionLines = inspections.flatMap(item => {
+    const { first, scheduleRevision: revision } = item;
+    return [
+      `- ${item.info.assetId} · departure ${reportTimestamp(item.info.departureAt)} · latest decline ${number(item.latest.declinePct)} pp · reading ${reportTimestamp(item.latest.lastAt)} · ${item.owner ? `owner ${line(item.owner)}` : 'unassigned'}${item.finding ? ` · ${line(item.finding)} recorded by ${line(item.findingBy)} at ${reportTimestamp(item.foundAt)}` : ''}`,
+      `  First qualifying window · ${reportTimestamp(first.qualifiedAt)} · decline ${number(first.declinePct)} pp · rule ${line(item.ruleVersion)}`,
+      ...first.bins.map(bin => `  ${reportTimestamp(bin.startAt)} · median ${number(bin.levelPct)}% · ${number(bin.count)} samples · offsets ${offsetBounds(bin.offsets)}`),
+      `  Inspection receipt · raw ${line(provenance(first.qualifiedRaw))} · derived ${line(provenance(first.output))} · received ${reportTimestamp(first.receivedAt)}`,
+      ...(revision ? [
+        `  Departure updated · ${scheduledTime(revision.previousDepartureAt)} → ${scheduledTime(revision.departureAt)} · ${line(revision.source)} at ${reportTimestamp(revision.revisedAt)}`,
+        `  Revision receipt · raw ${line(provenance(revision.raw))} · derived ${line(provenance(revision.output))} · received ${reportTimestamp(revision.receivedAt)}`,
+      ] : []),
+    ];
+  });
+  const followupLines = roster.filter(item => item.coverageFollowup).flatMap(item => {
+    const { owner, claimedAt, outcome, completedAt, completedBy, evidence } = item.coverageFollowup;
+    return [
+      `- ${item.info.assetId} · ${line(owner)} claimed ${reportTimestamp(claimedAt)} · ${outcome ? `${line(outcome)} by ${line(completedBy)} at ${reportTimestamp(completedAt)}` : 'open'}`,
+      `  No vehicle data at ${reportTimestamp(evidence.sourceClockAt)} source time · raw ${line(provenance(evidence.raw))} · derived ${line(provenance(evidence.output))}`,
+    ];
+  });
   const sections = [
     'Cooling inspection handoff · Simulated', `${line(run.depot)} · Run ${line(run.id)}`,
     `Source clock ${reportTimestamp(run.clockAt)} · ${line(run.state)}`, '',
     'Reported overtemperature',
     ...(warnings.length ? warnings.map(item => `- ${item.assetId} · ${item.code} · first ${reportTimestamp(item.firstAt)} · latest ${reportTimestamp(item.lastAt)} · ${item.acknowledgedBy ? `acknowledged by ${line(item.acknowledgedBy)}` : 'awaiting acknowledgment'} · ${provenance(item.firstRaw)}`) : ['- No code received']),
     '', 'Inspection cases',
-    ...(inspections.length ? inspections.map(item => `- ${item.info.assetId} · departure ${reportTimestamp(item.info.departureAt)} · ${item.latest.declinePct} pp decline · evidence ${reportTimestamp(item.latest.lastAt)} · ${item.owner ? `owner ${line(item.owner)}` : 'unassigned'}${item.finding ? ` · ${line(item.finding)} recorded by ${line(item.findingBy)} at ${reportTimestamp(item.foundAt)}` : ''} · ${provenance(item.first.qualifiedRaw)}`) : ['- No inspection cases']),
+    ...(inspectionLines.length ? inspectionLines : ['- No inspection cases']),
     '', 'Roster coverage',
     ...roster.map(item => `- ${item.info.assetId} · ${coverageNames[item.level]} · feed ${item.feed} · last observed ${reportTimestamp(item.lastAt)}`),
-    ...(run.quality?.total ? ['', 'Flagged source observations', ...Object.entries(run.quality.byReason)
+    ...(followupLines.length ? ['', 'Coverage follow-ups', ...followupLines] : []),
+    ...(run.quality?.total ? ['', 'Flagged source records', ...Object.entries(run.quality.byReason)
     .map(([reason, count]) => `- ${line(reason)} · ${count}`)] : []),
     '', 'Continue the fleet’s routine pre-trip procedures.',
   ];
@@ -111,6 +189,7 @@ function linkBoard() {
   url.searchParams.set('run', board.run.id);
   if (selected) url.searchParams.set('truck', selected);
   else url.searchParams.delete('truck');
+  url.hash = '';
   if (!navigator.clipboard) return feedback(url.href);
   navigator.clipboard.writeText(url.href).then(
     () => feedback('Run link copied. Anyone opening it still needs board access.'),
@@ -118,10 +197,10 @@ function linkBoard() {
   );
 }
 
-function drawEvidence(canvas, bins) {
+function drawEvidence(canvas, bins, binStart) {
   const context = canvas.getContext('2d');
   const width = canvas.clientWidth;
-  if (!context || width < 100) return;
+  if (!context || width < 100 || !bins.length) return;
   const height = canvas.clientHeight;
   const ratio = window.devicePixelRatio || 1;
   canvas.width = Math.round(width * ratio);
@@ -130,7 +209,7 @@ function drawEvidence(canvas, bins) {
   const left = 51;
   const right = width - 13;
   const top = 15;
-  const bottom = height - 29;
+  const bottom = height - 12;
   const values = bins.map(bin => bin.levelPct);
   const min = Math.max(0, Math.floor((Math.min(...values) - 0.1) * 2) / 2);
   const max = Math.min(100, Math.ceil((Math.max(...values) + 0.1) * 2) / 2);
@@ -138,8 +217,8 @@ function drawEvidence(canvas, bins) {
   const y = value => bottom - (bottom - top) * (value - min) / (max - min);
   context.font = '11px system-ui, sans-serif';
   context.lineWidth = 1;
-  context.strokeStyle = '#dce6ec';
-  context.fillStyle = '#496476';
+  context.strokeStyle = '#b7c8be';
+  context.fillStyle = '#405952';
   context.textAlign = 'right';
   for (const level of [max, (min + max) / 2, min]) {
     const heightAtLevel = y(level);
@@ -149,8 +228,16 @@ function drawEvidence(canvas, bins) {
     context.stroke();
     context.fillText(`${number(level)}%`, left - 7, heightAtLevel + 4);
   }
-  context.textAlign = 'center';
-  bins.forEach((bin, index) => context.fillText(`Bin ${index + 1}`, x(index), bottom + 19));
+  const active = bins.findIndex(bin => bin.startAt === binStart);
+  if (active !== -1) {
+    context.beginPath();
+    context.moveTo(x(active), top);
+    context.lineTo(x(active), bottom);
+    context.strokeStyle = '#7caaa4';
+    context.setLineDash([3, 4]);
+    context.stroke();
+    context.setLineDash([]);
+  }
   context.beginPath();
   values.forEach((value, index) => index === 0 ? context.moveTo(x(index), y(value)) : context.lineTo(x(index), y(value)));
   context.lineWidth = 2.5;
@@ -162,11 +249,23 @@ function drawEvidence(canvas, bins) {
     context.arc(x(index), y(value), 4.5, 0, 2 * Math.PI);
     context.fill();
   });
+  if (active !== -1) {
+    context.beginPath();
+    context.arc(x(active), y(values[active]), 7, 0, 2 * Math.PI);
+    context.fillStyle = '#fff';
+    context.fill();
+    context.lineWidth = 2.5;
+    context.stroke();
+    context.beginPath();
+    context.arc(x(active), y(values[active]), 2.5, 0, 2 * Math.PI);
+    context.fillStyle = '#0a6e69';
+    context.fill();
+  }
 }
 
 let chart;
 const chartObserver = new ResizeObserver(() => {
-  if (chart?.canvas.isConnected) drawEvidence(chart.canvas, chart.bins);
+  if (chart?.canvas.isConnected) drawEvidence(chart.canvas, chart.bins, activeBin);
 });
 
 function render() {
@@ -177,45 +276,59 @@ function render() {
     `<option value="${escapeHtml(item.id)}">${clock(item.start_at)} · ${escapeHtml(item.id.slice(0, 14))}</option>`).join(''));
   filter.value = pendingRun && runs.some(item => item.id === pendingRun) ? pendingRun : choose;
   pendingRun = '';
-  el('depot').textContent = run?.depot ?? 'Fleet depot';
+  updateText('depot', run?.depot ?? 'Fleet depot');
   const status = run ? { live: 'Live', finished: 'Finished', interrupted: 'Interrupted',
     'delivery unconfirmed': 'Delivery unconfirmed' }[run.state] : 'Awaiting input';
-  el('status').textContent = run?.id.startsWith('local-') ? `Local trial · ${status}` : status;
+  updateText('status', run?.id.startsWith('local-') ? `Local trial · ${status}` : status);
   el('status').dataset.state = run?.state ?? '';
-  el('run-meta').textContent = run
-    ? `${run.id} · ${clock(run.clockAt)} IST source clock` : 'Awaiting a simulation run';
+  updateText('source-clock', run ? `${clock(run.clockAt)} IST` : '—');
+  updateText('source-elapsed', age(run?.clockAt, run?.startAt));
+  updateText('run-meta', !run ? 'Awaiting a simulation run'
+    : run.id.length > 24 ? `${run.id.slice(0, 12)}…${run.id.slice(-8)}` : run.id);
+  el('run-meta').title = run?.id ?? '';
   const pendingWarnings = warnings.filter(item => item.acknowledgedAt == null).length;
   const open = inspections.filter(item => !item.finding);
   const current = roster.filter(item => item.feed === 'current').length;
-  const next = open.find(item => !item.owner && item.info.departureAt > (run?.clockAt ?? Infinity));
+  const next = nextInspection();
   el('summary').hidden = !run;
+  el('next-card').hidden = !run;
   el('export').hidden = !run;
   el('delivery-panel').hidden = !run;
-  updateHtml('summary', [
-    summaryCard('Next inspection', next?.info.assetId ?? '—',
-      next ? `Departs ${clock(next.info.departureAt)} IST` : 'No unassigned upcoming case', 'priority'),
-    summaryCard('Open inspections', open.length, `${open.filter(item => item.owner).length} assigned`),
-    summaryCard('Warnings to hand off', pendingWarnings, `${warnings.length - pendingWarnings} acknowledged`, pendingWarnings ? 'urgent' : ''),
-    summaryCard('Current feeds at source clock', `${current}/${roster.length}`,
-      `${roster.filter(item => item.feed === 'silent').length} silent · ${roster.filter(item => item.feed === 'stale').length} stale`),
-  ].join(''));
+  updateText('next-value', next?.info.assetId ?? '—');
+  updateText('next-note', next
+    ? `Departs ${clock(next.info.departureAt)} IST · ${age(next.info.departureAt, run.clockAt)} remaining`
+    : 'No unassigned upcoming case');
+  updateText('next-cta-label', next ? 'Open evidence' : 'Review queue');
+  el('next-change').hidden = !next?.scheduleRevision;
+  updateText('next-change', next?.scheduleRevision
+    ? `Departure updated · was ${scheduledTime(next.scheduleRevision.previousDepartureAt)}` : '');
+  updateText('inspections-value', open.length);
+  updateText('inspections-note', `${open.filter(item => item.owner).length} assigned`);
+  updateText('warnings-value', pendingWarnings);
+  updateText('warnings-note', `${warnings.length - pendingWarnings} acknowledged`);
+  updateText('feeds-value', `${current}/${roster.length}`);
+  updateText('feeds-note', `${roster.filter(item => item.feed === 'silent').length} silent · ${roster.filter(item => item.feed === 'stale').length} stale`);
+  el('warnings-card').classList.toggle('urgent', pendingWarnings > 0);
+
   const quality = run?.quality;
   const deliveryRows = run?.progress.length ? table(['Output', 'Source clock · IST', 'Received · IST', 'Topic / partition / offset'],
     run.progress.map(item => `<tr><td><strong>${item.lane === 'warning' ? 'Warnings' : 'Inspections'}</strong></td>
       <td data-label="Source clock · IST">${clock(item.clockAt)}</td><td data-label="Received · IST">${clock(item.receivedAt)}</td>
       <td data-label="Topic / partition / offset" class="offset">${escapeHtml(provenance(item.output))}</td></tr>`))
     : '<p class="empty">Awaiting delivery from both outputs.</p>';
-  const qualityText = quality?.total ? `<p class="quality">${number(quality.total)} flagged source observations · ${Object.entries(quality.byReason)
+  const qualityText = quality?.total ? `<p class="quality">${number(quality.total)} flagged source records · ${Object.entries(quality.byReason)
     .map(([reason, count]) => `${escapeHtml(reason)} ×${number(count)}`).join(' · ')}</p>` : '';
   updateHtml('delivery', deliveryRows + qualityText);
-  el('warning-count').textContent = pendingWarnings;
-  el('case-count').textContent = open.length;
-  el('roster-count').textContent = roster.length;
+  updateText('warning-count', pendingWarnings);
+  updateText('case-count', open.length);
+  updateText('roster-count', roster.length);
   if (pendingTruck && inspections.some(row => row.info.assetId === pendingTruck)) {
-    selected = pendingTruck;
+    selectInspection(run.id, pendingTruck);
     pendingTruck = '';
   }
-  if (!inspections.some(row => row.info.assetId === selected)) selected = inspections[0]?.info.assetId ?? '';
+  if (selectedRun !== (run?.id ?? '') || !inspections.some(row => row.info.assetId === selected)) {
+    selectInspection(run?.id ?? '', inspections[0]?.info.assetId ?? '');
+  }
 
   updateHtml('warnings', warnings.length ? warnings.map(row =>
     `<article class="warning"><div><strong>${escapeHtml(row.assetId)}</strong> · <code>${escapeHtml(row.code)}</code>
@@ -224,28 +337,83 @@ function render() {
     ? ` · First derived offset ${escapeHtml(row.firstOutput.offset)}` : ''}
         · Kafka to board ${wallDelay(row.firstRaw?.kafkaTimestamp, row.firstReceivedAt)}</small></div>
       ${row.acknowledgedBy ? `<span class="chip">Acknowledged by ${escapeHtml(row.acknowledgedBy)}</span>`
-    : `<button type="button" data-action="acknowledge" data-asset="${escapeHtml(row.assetId)}">Acknowledge</button>`}</article>`).join('')
+    : `<button type="button" data-action="acknowledge" data-asset="${escapeHtml(row.assetId)}"
+        data-focus-key="${escapeHtml(run.id)}/${escapeHtml(row.assetId)}">Acknowledge</button>`}</article>`).join('')
     : '<p class="empty">No overtemperature code received in this run.</p>');
 
-  updateHtml('inspections', inspections.length ? table(['Truck', 'Departure · IST', 'Indicated decline', 'Status'],
+  const axis = departureAxis(run, inspections);
+  const axisHeading = axis ? `<div class="departure-axis">
+    <span class="departure-range">${clock(axis.start)}–${clock(axis.end)} IST</span>
+    <span class="departure-legend"><span class="legend-source">Source clock</span>
+      <span class="legend-scheduled">Scheduled departure</span></span></div>` : '';
+  const queueChanged = updateHtml('inspections', inspections.length
+    ? axisHeading + table(['Truck', 'Departure · IST', 'Indicated decline', 'Status'],
     inspections.map(row => `<tr class="${selected === row.info.assetId ? 'selected' : ''}">
       <td><button type="button" class="vehicle" data-select="${escapeHtml(row.info.assetId)}"
+        data-focus-key="${escapeHtml(run.id)}/${escapeHtml(row.info.assetId)}"
         aria-pressed="${selected === row.info.assetId}">${escapeHtml(row.info.assetId)}</button></td>
-      <td>${departure(row, run.clockAt)}</td><td>${number(row.latest.declinePct)} pp
+      <td class="departure-cell">${departure(row, axis)}</td><td>${number(row.latest.declinePct)} pp
         <small>${escapeHtml(row.latest.temperature?.label ?? 'Temperature context unavailable')}</small></td>
       <td>${row.finding ? 'Finding recorded' : row.owner ? escapeHtml(row.owner) : 'Unassigned'}</td></tr>`))
     : '<p class="empty">No truck has met the sustained-decline rule.</p>');
+  if (queueChanged) {
+    for (const track of el('inspections').querySelectorAll('.departure-track')) {
+      track.style.setProperty('--source-position', track.dataset.sourcePosition);
+      track.style.setProperty('--scheduled-position', track.dataset.scheduledPosition);
+    }
+  }
 
-  updateHtml('roster', roster.length ? table(['Truck', 'Feed', 'Level evidence'], roster.map(row =>
+  el('roster-filters').hidden = !roster.length;
+  for (const button of el('roster-filters').querySelectorAll('[data-roster-filter]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.rosterFilter === rosterFilter));
+  }
+  const shownRoster = rosterFilter === 'gaps'
+    ? roster.filter(row => row.feed === 'stale' || row.feed === 'silent') : roster;
+  updateHtml('roster', shownRoster.length ? table(['Truck', 'Feed', 'Level evidence'], shownRoster.map(row =>
     `<tr><td><strong>${escapeHtml(row.info.assetId)}</strong></td>
        <td class="chip ${row.feed !== 'current' ? 'attention' : ''}">${{ silent: 'No vehicle data', stale: 'Stale', current: 'Current' }[row.feed]}
          <small>${row.lastAt == null ? 'Awaiting first reading' : `Last seen ${clock(row.lastAt)} IST`}</small></td>
        <td>${escapeHtml(coverageNames[row.level])}${quality?.byAsset?.[row.info.assetId] > 0
-    ? `<small>${number(quality.byAsset[row.info.assetId])} flagged observations</small>` : ''}${row.level === 'collecting'
+    ? `<small>${number(quality.byAsset[row.info.assetId])} flagged records</small>` : ''}${row.level === 'collecting'
     ? `<small>${row.validBins}/4 bins${row.issue ? ` · ${escapeHtml(row.issue)}` : ''}</small>` : ''}</td></tr>`))
-    : '<p class="empty">Awaiting the run roster.</p>');
+    : `<p class="empty">${roster.length ? 'No stale or silent feeds at the source clock.' : 'Awaiting the run roster.'}</p>`);
 
-  const detail = inspections.find(row => row.info.assetId === selected);
+  renderCoverageFollowups(roster, run);
+  renderDetail(inspections.find(row => row.info.assetId === selected));
+}
+
+function renderCoverageFollowups(roster, run) {
+  const rows = roster.filter(row => row.coverageFollowupEligible || row.coverageFollowup);
+  el('coverage-followup-panel').hidden = !rows.length;
+  const list = el('coverage-followups');
+  const drafts = new Map([...list.querySelectorAll('select')].map(control => [control.dataset.focusKey, control.value]));
+  const actor = el('actor').value.trim();
+  const html = rows.map(row => {
+    const asset = escapeHtml(row.info.assetId);
+    const key = `${escapeHtml(run.id)}/${asset}/coverage`;
+    const followup = row.coverageFollowup;
+    const label = followup?.outcome
+      ? `${escapeHtml(followup.outcome)} · ${escapeHtml(followup.completedBy)}`
+      : followup ? `Assigned to ${escapeHtml(followup.owner)}` : 'No vehicle data after the first 30 seconds';
+    const action = !followup
+      ? `<button type="button" data-action="claim-coverage" data-asset="${asset}" data-focus-key="${key}/claim">Claim follow-up</button>`
+      : !followup.outcome && actor === followup.owner
+        ? `<form data-coverage-followup data-asset="${asset}">
+          <label>Outcome <select name="outcome" data-focus-key="${key}/outcome" required><option value="">Select an outcome</option>
+          ${coverageOutcomes.map(outcome => `<option>${outcome}</option>`).join('')}</select></label>
+          <button type="submit" data-focus-key="${key}/finish">Close follow-up</button></form>` : '';
+    return `<article class="coverage-followup"><div><strong>${asset}</strong>
+      <small>${label}</small>${followup ? `<small>No vehicle data at ${clock(followup.evidence.sourceClockAt)} IST source time</small>` : ''}
+      </div>${action}</article>`;
+  }).join('');
+  if (updateHtml('coverage-followups', html)) {
+    for (const control of list.querySelectorAll('select')) {
+      if (drafts.has(control.dataset.focusKey)) control.value = drafts.get(control.dataset.focusKey);
+    }
+  }
+}
+
+function renderDetail(detail) {
   if (!detail) {
     chartObserver.disconnect();
     chart = undefined;
@@ -253,39 +421,75 @@ function render() {
     return;
   }
   const { latest, first, owner, finding, findingBy, ruleVersion } = detail;
+  const hasLaterWindow = first.qualifiedRaw?.offset !== latest.qualifiedRaw?.offset;
+  if (!hasLaterWindow) evidenceView = 'first';
   const shown = evidenceView === 'latest' ? latest : first;
+  const previousBin = activeBin;
+  if (!shown.bins.some(bin => bin.startAt === activeBin)) activeBin = null;
+  const asset = escapeHtml(selected);
+  updateHtml('detail', `<div class="detail-body" data-run="${escapeHtml(selectedRun)}" data-asset="${asset}">
+    <div class="detail-title"><div><strong>${asset}</strong><p>Indicated decline · cause unknown</p></div>
+      <span id="evidence-decline"></span></div>
+    <div class="evidence-age"><span>Last qualifying reading <strong id="evidence-reading"></strong></span>
+      <span>Age at departure <strong id="evidence-age"></strong></span></div>
+    <section class="departure-revision" id="departure-revision" aria-label="Departure update" hidden></section>
+    <div class="window-control" id="evidence-window" role="group" aria-label="Evidence window" hidden>
+      <button type="button" data-evidence="first" aria-pressed="true">First qualifying</button>
+      <button type="button" data-evidence="latest" aria-pressed="false">Latest qualifying</button></div>
+    <div class="chart"><span>Median indicated level</span><canvas id="level-chart" aria-hidden="true"></canvas>
+      <div class="chart-bins" id="chart-bins" role="group" aria-label="Select an evidence bin"></div>
+      <span class="chart-selection" id="chart-selection" aria-live="polite"></span></div>
+    <dl class="evidence-route" aria-label="Evidence delivery">
+      <div class="evidence-stop"><dt>Raw closing offset</dt><dd id="route-raw">—</dd></div>
+      <div class="evidence-stop"><dt>Derived inspection offset</dt><dd id="route-derived">—</dd></div>
+      <div class="evidence-stop"><dt>Board receipt</dt><dd id="route-receipt">—</dd></div>
+    </dl>
+    <div id="evidence-bins"></div>
+    <p class="measurement" id="evidence-temperature"></p>
+    <div class="case-action" id="case-action"></div>
+    <details class="provenance" id="trace"><summary>Decision trace</summary><dl id="trace-fields"></dl></details>
+    </div>`);
+  updateText('evidence-decline', `−${number(shown.declinePct)} pp`);
+  updateText('evidence-reading', `${clock(shown.lastAt)} IST`);
+  updateText('evidence-age', age(detail.info.departureAt, shown.lastAt, true));
+  const revision = detail.scheduleRevision;
+  el('departure-revision').hidden = !revision;
+  updateHtml('departure-revision', revision ? `
+    <div class="revision-heading"><strong>Departure updated</strong>
+      <small>${escapeHtml(revision.source)} · ${clock(revision.revisedAt)} IST</small></div>
+    <div class="revision-times"><span>Was <strong>${scheduledTime(revision.previousDepartureAt)}</strong></span>
+      <span>Now <strong>${scheduledTime(revision.departureAt)}</strong></span></div>
+    <dl class="revision-records"><dt>Raw schedule record</dt><dd>${escapeHtml(provenance(revision.raw))}</dd>
+      <dt>Derived update</dt><dd>${escapeHtml(provenance(revision.output))}</dd></dl>` : '');
+  updateText('route-raw', shown.qualifiedRaw?.offset ?? '—');
+  updateText('route-derived', shown.output?.offset ?? '—');
+  updateText('route-receipt', shown.receivedAt == null ? '—' : `${clock(shown.receivedAt)} IST`);
+  el('evidence-window').hidden = !hasLaterWindow;
+  for (const button of el('evidence-window').querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(evidenceView === button.dataset.evidence));
+  }
+  const chartBinsChanged = updateHtml('chart-bins', shown.bins.map((bin, index) =>
+    `<button type="button" class="bin-point" data-bin="${escapeHtml(bin.startAt)}" data-focus-key="${escapeHtml(bin.startAt)}"
+      aria-label="Bin ${index + 1}, ${clock(bin.startAt)} IST" aria-pressed="false">Bin ${index + 1}</button>`).join(''));
   const evidence = table(['Bin · IST', 'Level median', 'Samples', 'Coolant °C'], shown.bins.map(bin =>
-    `<tr><td>${clock(bin.startAt)}</td><td>${number(bin.levelPct)}%</td>
+    `<tr data-bin-row="${escapeHtml(bin.startAt)}"><td>${clock(bin.startAt)}</td>
+      <td>${number(bin.levelPct)}%</td>
       <td>${number(bin.count)}</td><td>${bin.tempC === null ? '—' : number(bin.tempC)}</td></tr>`));
+  const binsChanged = updateHtml('evidence-bins', evidence);
+  updateText('evidence-temperature', shown.temperature
+    ? `${shown.temperature.label} · coolant range ${number(shown.temperature.minC)}–${number(shown.temperature.maxC)}°C`
+    : 'Temperature context unavailable');
+
   const actor = el('actor').value.trim();
   const ownership = finding ? `<p><strong>${escapeHtml(finding)}</strong> · ${escapeHtml(findingBy)}</p>`
     : owner ? `<p>Claimed by <strong>${escapeHtml(owner)}</strong></p>`
-    : `<p><button type="button" data-action="claim" data-asset="${escapeHtml(selected)}">Claim inspection</button></p>`;
-  const form = !finding && owner && owner === actor ? `<form id="finding-form" data-asset="${escapeHtml(selected)}">
+    : `<p><button type="button" data-action="claim" data-asset="${asset}">Claim inspection</button></p>`;
+  const form = !finding && owner && owner === actor ? `<form id="finding-form" data-asset="${asset}">
     <label>Finding <select name="finding" required><option value="">Select a finding</option>${findingTypes
     .map(value => `<option>${escapeHtml(value)}</option>`).join('')}</select></label>
     <button type="submit">Record finding</button></form>` : '';
-  const savedFinding = document.querySelector('#finding-form select')?.value;
-  const savedAsset = el('finding-form')?.dataset.asset;
-  const wasTraceOpen = el('trace')?.open ?? false;
-  const traceAsset = el('trace')?.dataset.asset;
-  const hasLaterWindow = first.qualifiedRaw?.offset !== latest.qualifiedRaw?.offset;
-  updateHtml('detail', `<div class="detail-body">
-    <div class="detail-title"><div><strong>${escapeHtml(selected)}</strong><p>Indicated decline · cause unknown</p></div>
-      <span>−${number(shown.declinePct)} pp</span></div>
-    <div class="evidence-age"><span>Last qualifying reading <strong>${clock(shown.lastAt)} IST</strong></span>
-      <span>Age at departure <strong>${age(detail.info.departureAt, shown.lastAt, true)}</strong></span></div>
-    ${hasLaterWindow ? `<div class="window-control" aria-label="Evidence window">
-      <button type="button" data-evidence="first" aria-pressed="${evidenceView === 'first'}">First qualifying</button>
-      <button type="button" data-evidence="latest" aria-pressed="${evidenceView === 'latest'}">Latest qualifying</button></div>` : ''}
-    <div class="chart"><span>Median indicated level</span><canvas id="level-chart" aria-hidden="true"></canvas></div>
-    ${evidence}
-    <p class="measurement">${shown.temperature ? `${escapeHtml(shown.temperature.label)} · coolant range ${number(shown.temperature.minC)}–${number(shown.temperature.maxC)}°C`
-    : 'Temperature context unavailable'}</p>
-    <div class="case-action">${ownership}${form}</div>
-    <details class="provenance" id="trace" data-asset="${escapeHtml(selected)}">
-      <summary>Decision trace</summary>
-      <dl><dt>Decision event time</dt><dd>${clock(shown.qualifiedAt)} IST</dd>
+  updateHtml('case-action', ownership + form);
+  updateHtml('trace-fields', `<dt>Decision event time</dt><dd>${clock(shown.qualifiedAt)} IST</dd>
       <dt>Raw closing record</dt><dd>${escapeHtml(provenance(shown.qualifiedRaw))}</dd>
       <dt>Sample offset bounds</dt><dd>${shown.bins.map(bin => offsetBounds(bin.offsets)).join(', ')}</dd>
       <dt>Derived Kafka record</dt><dd>${escapeHtml(provenance(shown.output))}</dd>
@@ -294,20 +498,30 @@ function render() {
       <dt>Derived Kafka wall time</dt><dd>${shown.output?.kafkaTimestamp == null ? 'Unavailable' : `${clock(shown.output.kafkaTimestamp)} IST`}</dd>
       <dt>Board receipt</dt><dd>${shown.receivedAt == null ? 'Unavailable' : `${clock(shown.receivedAt)} IST`}</dd>
       <dt>Kafka to board</dt><dd>${wallDelay(shown.qualifiedRaw?.kafkaTimestamp, shown.receivedAt)}</dd>
-      <dt>Rule</dt><dd>${escapeHtml(ruleVersion)}</dd></dl>
-    </details>
-    </div>`);
-  if (wasTraceOpen && traceAsset === selected) el('trace').open = true;
+      <dt>Rule</dt><dd>${escapeHtml(ruleVersion)}</dd>`);
   const canvas = el('level-chart');
   if (chart?.canvas !== canvas) {
     chartObserver.disconnect();
     chart = { canvas, bins: shown.bins };
     chartObserver.observe(canvas);
-    drawEvidence(canvas, shown.bins);
   }
-  if (savedAsset === selected && savedFinding && document.querySelector('#finding-form select')) {
-    document.querySelector('#finding-form select').value = savedFinding;
+  if (binsChanged || chartBinsChanged || previousBin !== activeBin) {
+    chart.bins = shown.bins;
+    renderBinSelection();
   }
+}
+
+function renderBinSelection() {
+  const index = chart.bins.findIndex(bin => bin.startAt === activeBin);
+  for (const button of el('chart-bins').querySelectorAll('[data-bin]')) {
+    button.setAttribute('aria-pressed', String(Number(button.dataset.bin) === activeBin));
+  }
+  for (const row of el('evidence-bins').querySelectorAll('[data-bin-row]')) {
+    row.classList.toggle('is-active', Number(row.dataset.binRow) === activeBin);
+  }
+  const bin = chart.bins[index];
+  updateText('chart-selection', bin ? `Bin ${index + 1} · ${number(bin.levelPct)}% median · ${number(bin.count)} samples` : '');
+  drawEvidence(chart.canvas, chart.bins, activeBin);
 }
 
 async function refresh() {
@@ -329,7 +543,7 @@ async function refresh() {
   }
 }
 
-async function act(action, assetId, finding) {
+async function act(action, assetId, result) {
   if (!board?.run || working || viewChanging) return;
   const actor = el('actor').value.trim();
   if (!actor) {
@@ -340,13 +554,18 @@ async function act(action, assetId, finding) {
   working = true;
   feedback('');
   try {
+    const payload = { runId: board.run.id, assetId, action, actor };
+    if (action === 'finding') payload.finding = result;
+    if (action === 'finish-coverage') payload.outcome = result;
     const response = await fetch('/api/actions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(4500),
-      body: JSON.stringify({ runId: board.run.id, assetId, action, actor, finding }),
+      body: JSON.stringify(payload),
     });
     if (!response.ok) throw new Error((await response.json()).error);
     feedback({ claim: `Inspection claimed for ${assetId}.`,
-      acknowledge: `Warning acknowledged for ${assetId}.`, finding: `Finding recorded for ${assetId}.` }[action]);
+      acknowledge: `Warning acknowledged for ${assetId}.`, finding: `Finding recorded for ${assetId}.`,
+      'claim-coverage': `Coverage follow-up claimed for ${assetId}.`,
+      'finish-coverage': `Coverage follow-up closed for ${assetId}.` }[action]);
   } catch (error) {
     feedback(error.message || 'Could not record the action.');
   } finally {
@@ -365,35 +584,59 @@ el('actor').addEventListener('input', () => {
 });
 el('run-select').addEventListener('change', () => {
   viewChanging = true;
-  selected = '';
   pendingTruck = '';
-  evidenceView = 'first';
   feedback('');
   refresh();
 });
 el('export').addEventListener('click', downloadHandoff);
 el('share').addEventListener('click', linkBoard);
 document.addEventListener('click', event => {
+  const anchor = event.target.closest('a[data-jump]');
+  if (anchor && event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+    event.preventDefault();
+    const next = anchor.id === 'next-card' && !viewChanging && board?.run && nextInspection();
+    if (next) {
+      selectInspection(board.run.id, next.info.assetId);
+      render();
+      jumpTo('detail-title');
+    } else {
+      jumpTo(anchor.dataset.jump);
+    }
+    return;
+  }
+
   const button = event.target.closest('button');
   if (!button) return;
-  if (button.dataset.select && board) {
-    selected = button.dataset.select;
-    evidenceView = 'first';
+  if (button.dataset.rosterFilter && board) {
+    rosterFilter = button.dataset.rosterFilter;
     render();
-    if (matchMedia('(max-width: 820px)').matches) el('detail-title').focus();
-    else document.querySelector('[data-select][aria-pressed="true"]')?.focus();
   }
-  if (button.dataset.evidence && board) {
-    evidenceView = button.dataset.evidence;
+  if (button.dataset.select && board?.run && !viewChanging) {
+    selectInspection(board.run.id, button.dataset.select);
     render();
-    document.querySelector('[data-evidence][aria-pressed="true"]')?.focus();
+    if (matchMedia('(max-width: 980px)').matches) jumpTo('detail-title');
+    else el('inspections').querySelector('[data-select][aria-pressed="true"]')?.focus({ preventScroll: true });
+  }
+  if (button.dataset.evidence && board?.run && !viewChanging) {
+    evidenceView = button.dataset.evidence;
+    renderDetail(board.inspections.find(row => row.info.assetId === selected));
+  }
+  if (button.dataset.bin && chart && !viewChanging) {
+    const startAt = Number(button.dataset.bin);
+    activeBin = activeBin === startAt ? null : startAt;
+    renderBinSelection();
   }
   if (button.dataset.action) act(button.dataset.action, button.dataset.asset);
 });
 document.addEventListener('submit', event => {
-  if (event.target.id !== 'finding-form') return;
-  event.preventDefault();
-  act('finding', event.target.dataset.asset, new FormData(event.target).get('finding'));
+  const form = event.target;
+  if (form.id === 'finding-form') {
+    event.preventDefault();
+    act('finding', form.dataset.asset, new FormData(form).get('finding'));
+  } else if (form.hasAttribute('data-coverage-followup')) {
+    event.preventDefault();
+    act('finish-coverage', form.dataset.asset, new FormData(form).get('outcome'));
+  }
 });
 
 async function poll() {

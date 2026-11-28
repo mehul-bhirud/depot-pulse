@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
-import { scenario } from './scenario.mjs';
+import { configuredScenario, scenario } from './scenario.mjs';
 import { createTransform } from './transform.mjs';
 
 const url = new URL(process.env.APP_INGEST_URL || 'http://127.0.0.1:3000/api/events');
@@ -8,8 +8,7 @@ if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error
 const runId = `local-${randomUUID()}`;
 const startAt = Date.now();
 const detector = createTransform();
-const variant = process.env.SCENARIO ?? 'handover';
-if (!['handover', 'coverage-check'].includes(variant)) throw new Error('SCENARIO must be handover or coverage-check');
+const variant = configuredScenario(process.env.SCENARIO);
 for (const [offset, event] of scenario({ runId, startAt, variant }).entries()) {
   const wait = startAt + (event.at - startAt) / 20 - Date.now();
   if (wait > 0) await delay(wait);

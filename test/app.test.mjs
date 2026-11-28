@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { mkdtemp, rmdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { scenario } from '../src/scenario.mjs';
 import { createApp } from '../src/server.mjs';
@@ -13,10 +14,22 @@ const serviceKey = 'test-ingest-token';
 const operatorKey = 'test-board-token';
 const operatorAuth = `Basic ${Buffer.from(`coordinator:${operatorKey}`).toString('base64')}`;
 
-function outputs(runId, started = startAt) {
+function outputs(runId, started = startAt, variant = 'handover') {
   const processor = createTransform();
-  return scenario({ runId, startAt: started }).flatMap((event, index) =>
+  return scenario({ runId, startAt: started, variant }).flatMap((event, index) =>
     processor.process(event, { offset: String(index), topic: 'input-telemetry', partition: 0 }));
+}
+
+async function temporaryDatabase(t) {
+  const folder = await mkdtemp(join(tmpdir(), 'cooling-app-test-'));
+  const databasePath = join(folder, 'board.sqlite');
+  t.after(async () => {
+    for (const path of [databasePath, databasePath + '-wal', databasePath + '-shm']) {
+      await unlink(path).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+    }
+    await rmdir(folder);
+  });
+  return databasePath;
 }
 
 async function openApp(options = {}) {
@@ -56,14 +69,7 @@ async function openApp(options = {}) {
 }
 
 test('ingestion, ordered inspection claims, warning handoff and findings persist across restart', async (t) => {
-  const folder = await mkdtemp(join(tmpdir(), 'cooling-app-test-'));
-  const databasePath = join(folder, 'board.sqlite');
-  t.after(async () => {
-    for (const path of [databasePath, databasePath + '-wal', databasePath + '-shm']) {
-      await unlink(path).catch((error) => { if (error.code !== 'ENOENT') throw error; });
-    }
-    await rmdir(folder);
-  });
+  const databasePath = await temporaryDatabase(t);
   const runId = 'durable-run';
   const app = await openApp({ databasePath });
   try {
@@ -231,5 +237,247 @@ test('data quality counts persisted notices once by reason and truck', async () 
     });
   } finally {
     await app.close();
+  }
+});
+
+test('schedule provenance comes from the triggering envelope and survives later snapshots and restart', async (t) => {
+  const databasePath = await temporaryDatabase(t);
+  const legacy = new DatabaseSync(databasePath);
+  legacy.exec(`CREATE TABLE evidence_deliveries (
+    run TEXT, asset TEXT, lane TEXT, raw_offset INTEGER, received INTEGER NOT NULL, output TEXT,
+    PRIMARY KEY (run, asset, lane, raw_offset)
+  )`);
+  legacy.close();
+  const runId = 'dispatch-run';
+  const inspections = outputs(runId, startAt, 'reschedule').filter((event) => event.type === 'inspection')
+    .map((event, index) => ({ ...event, output: { topic: event.lane, partition: 0, offset: String(index) } }));
+  const firstCases = inspections.filter((event) => event.at === startAt + 130_000);
+  const a17 = firstCases.find((event) => event.assetId === 'A17');
+  const a17At = (seconds) => inspections.filter((event) => event.assetId === 'A17'
+    && event.at === startAt + seconds * 1000);
+  const triggering = a17At(145).at(-1);
+  const [copied] = a17At(150);
+  const revision = {
+    revision: 2, previousDepartureAt: startAt + 600_000, departureAt: startAt + 360_000,
+    revisedAt: startAt + 145_000, source: 'Simulated dispatch', raw: triggering.raw,
+  };
+  const wrongTopic = { ...copied, raw: { ...revision.raw, topic: 'other-raw' } };
+  let now = startAt + 200_000;
+  const row = async (app) => (await app.board(runId)).inspections.find((item) => item.info.assetId === 'A17');
+  let acceptedAt;
+  const app = await openApp({ databasePath, now: () => now });
+  try {
+    for (const event of firstCases) await app.put(event);
+    const initial = await app.board(runId);
+    const a17Initial = initial.inspections[1];
+    assert.deepEqual(initial.inspections.map((item) => item.info.assetId), ['C11', 'A17']);
+    assert.equal(a17Initial.scheduleRevision, undefined);
+
+    await app.put(copied);
+    assert.equal((await app.request('/api/events', wrongTopic, `Bearer ${serviceKey}`)).status, 400);
+    const pending = await app.board(runId);
+    assert.deepEqual(pending.inspections.map((item) => item.info.assetId), ['A17', 'C11']);
+    assert.deepEqual(pending.inspections[0].scheduleRevision, { ...revision, output: null, receivedAt: null });
+    assert.deepEqual(pending.inspections[0].first, a17Initial.first);
+    assert.deepEqual(pending.inspections[0].latest, a17Initial.latest);
+    assert.equal((await app.action(runId, 'A17', 'claim', 'Pooja')).status, 200);
+
+    acceptedAt = now += 100;
+    assert.equal(await app.put(triggering), false);
+    now += 100;
+    assert.equal(await app.put({ ...triggering, output: { ...triggering.output, offset: '900' } }), false);
+    assert.equal(await app.put(a17), false);
+    const accepted = await row(app);
+    assert.deepEqual(accepted.scheduleRevision, { ...revision, output: triggering.output, receivedAt: acceptedAt });
+    assert.deepEqual(accepted.first, a17Initial.first);
+    assert.deepEqual(accepted.latest, a17Initial.latest);
+    assert.equal(accepted.owner, 'Pooja');
+  } finally {
+    await app.close();
+  }
+
+  const restarted = await openApp({ databasePath });
+  try {
+    const persisted = await row(restarted);
+    assert.deepEqual(persisted.scheduleRevision, { ...revision, output: triggering.output, receivedAt: acceptedAt });
+    assert.equal(persisted.owner, 'Pooja');
+  } finally {
+    await restarted.close();
+  }
+});
+
+test('older revision numbers cannot supersede the recorded departure', async () => {
+  const runId = 'dispatch-precedence';
+  const app = await openApp();
+  try {
+    const coverage = outputs(runId).find((event) => event.type === 'coverage' && event.assetId === 'A17');
+    const schedule = (revision, offset, departureAt) => {
+      const raw = { ...coverage.raw, offset };
+      return { ...coverage, raw, payload: { ...coverage.payload,
+        info: { ...coverage.payload.info, departureAt },
+        scheduleRevision: { revision, raw, departureAt, previousDepartureAt: coverage.payload.info.departureAt,
+          revisedAt: coverage.at, source: 'Simulated dispatch' } } };
+    };
+    const accepted = schedule(2, '40', startAt + 360_000);
+    const stale = schedule(1, '42', startAt + 420_000);
+    await app.put(accepted);
+    await app.put(stale);
+    const row = (await app.board(runId)).roster[0];
+    assert.equal(row.info.departureAt, accepted.payload.info.departureAt);
+    assert.deepEqual(row.scheduleRevision.raw, accepted.raw);
+    assert.equal(row.scheduleRevision.revision, 2);
+  } finally {
+    await app.close();
+  }
+});
+
+test('the legacy evidence writer can insert into a database reopened by the updated app', async (t) => {
+  const databasePath = await temporaryDatabase(t);
+  const app = await openApp({ databasePath });
+  await app.close();
+
+  const legacy = new DatabaseSync(databasePath);
+  try {
+    const insert = legacy.prepare('INSERT OR IGNORE INTO evidence_deliveries VALUES (?, ?, ?, ?, ?, ?)');
+    assert.equal(insert.run('legacy-run', 'A17', 'inspection', 100n, startAt, null).changes, 1);
+  } finally {
+    legacy.close();
+  }
+});
+
+test('ingestion rejects malformed revision payloads and disagreement with the effective departure', async () => {
+  const runId = 'invalid-dispatch';
+  const app = await openApp();
+  try {
+    const coverage = outputs(runId).find((event) => event.type === 'coverage' && event.assetId === 'A17');
+    const valid = {
+      revision: 1, previousDepartureAt: null, departureAt: coverage.payload.info.departureAt, revisedAt: coverage.at,
+      source: 'Simulated dispatch', raw: coverage.raw,
+    };
+    for (const scheduleRevision of [null, [], { ...valid, revision: 0 }, { ...valid, source: '  ' },
+      { ...valid, revisedAt: startAt - 1 }, { ...valid, revisedAt: startAt + 20 * 60_000 + 1 },
+      { ...valid, revisedAt: coverage.at + 1 },
+      { ...valid, previousDepartureAt: -1 }, { ...valid, departureAt: valid.departureAt + 1 },
+      { ...valid, raw: { ...valid.raw, partition: 1 } }, { ...valid, raw: { ...valid.raw, topic: 'other-raw' } },
+      { ...valid, raw: { ...valid.raw, offset: String(BigInt(valid.raw.offset) + 1n) } },
+      { ...valid, unexpected: true }]) {
+      const response = await app.request('/api/events', { ...coverage, payload: { ...coverage.payload, scheduleRevision } },
+        `Bearer ${serviceKey}`);
+      assert.equal(response.status, 400, JSON.stringify(scheduleRevision));
+    }
+    await app.put({ ...coverage, payload: { ...coverage.payload, scheduleRevision: valid } });
+    const row = (await app.board(runId)).roster[0];
+    assert.deepEqual(row.scheduleRevision, { ...valid, output: null, receivedAt: row.receivedAt });
+  } finally {
+    await app.close();
+  }
+});
+
+test('coverage eligibility waits for both the inspection clock and a settled truck snapshot', async () => {
+  const runId = 'coverage-lane-skew';
+  const events = outputs(runId);
+  const later = startAt + 35_000;
+  const progress = (lane, at) => events.find((event) => event.type === 'progress' && event.lane === lane && event.at === at);
+  const snapshot = (at) => events.find((event) => event.assetId === 'E03' && event.at === at);
+  const app = await openApp();
+  const row = async () => (await app.board(runId)).roster.find((item) => item.info.assetId === 'E03');
+  try {
+    await app.put(snapshot(startAt));
+    await app.put(progress('inspection', startAt));
+    await app.put(progress('warning', later));
+    assert.equal((await app.board(runId)).run.clockAt, later);
+    assert.equal((await row()).coverageFollowupEligible, false);
+    assert.equal((await app.action(runId, 'E03', 'claim-coverage', 'Pooja')).status, 409);
+
+    await app.put(progress('inspection', later));
+    assert.equal((await row()).coverageFollowupEligible, false);
+    const evidenceAt = startAt + 30_000;
+    const evidence = { ...snapshot(evidenceAt), output: { topic: 'inspection', partition: 0, offset: '55' } };
+    const dispatchRaw = { ...evidence.raw, offset: String(BigInt(evidence.raw.offset) - 1n) };
+    const scheduleRevision = { revision: 1, previousDepartureAt: evidence.payload.info.departureAt + 1,
+      departureAt: evidence.payload.info.departureAt, revisedAt: evidenceAt, raw: dispatchRaw, source: 'Simulated dispatch' };
+    await app.put({ ...evidence, raw: dispatchRaw, payload: { ...evidence.payload, scheduleRevision } });
+    assert.equal((await row()).coverageFollowupEligible, false);
+    await app.put(evidence);
+    assert.equal((await row()).coverageFollowupEligible, true);
+    assert.equal((await app.action(runId, 'E03', 'claim-coverage', 'Pooja')).status, 200);
+    assert.deepEqual((await row()).coverageFollowup.evidence,
+      { feed: 'silent', sourceClockAt: evidenceAt, raw: evidence.raw, output: evidence.output });
+  } finally {
+    await app.close();
+  }
+});
+
+test('coverage assignment uses source-clock eligibility and preserves independent work after feed recovery', async (t) => {
+  const databasePath = await temporaryDatabase(t);
+  const runId = 'coverage-followup';
+  const events = outputs(runId).map((event, index) => ({ ...event,
+    output: { topic: event.lane, partition: 0, offset: String(index) } }));
+  const silent = events.find((event) => event.at === startAt + 30_000 && event.assetId === 'E03');
+  const row = async (app, assetId = 'E03', selectedRun = runId) =>
+    (await app.board(selectedRun)).roster.find((item) => item.info.assetId === assetId);
+  const outcome = 'Telematics check requested';
+  const nowAtClaim = startAt + 3_600_000;
+  let now = nowAtClaim;
+  let owner;
+  let expected;
+  const app = await openApp({ databasePath, now: () => now });
+  try {
+    for (const event of events.filter((item) => item.at < silent.at)) await app.put(event);
+    await app.put(silent);
+    assert.equal((await row(app)).coverageFollowupEligible, false);
+    assert.equal((await row(app)).coverageFollowup, null);
+    assert.equal((await app.action(runId, 'E03', 'claim-coverage', 'Pooja')).status, 409);
+    for (const event of events.filter((item) => item.at === silent.at)) await app.put(event);
+    assert.equal((await row(app)).coverageFollowupEligible, true);
+    assert.equal((await row(app, 'D09')).coverageFollowupEligible, false);
+    assert.equal((await app.action(runId, 'D09', 'claim-coverage', 'Pooja')).status, 409);
+    assert.equal((await app.action(runId, 'E03', 'finish-coverage', 'Pooja', { outcome })).status, 409);
+
+    const actors = ['Pooja', 'Raj'];
+    const claims = await Promise.all(actors.map((actor) => app.action(runId, 'E03', 'claim-coverage', actor)));
+    assert.deepEqual(claims.map((response) => response.status).sort(), [200, 409]);
+    owner = actors[claims.findIndex((response) => response.status === 200)];
+    const other = actors.find((actor) => actor !== owner);
+    expected = { owner, claimedAt: nowAtClaim, outcome: null, completedAt: null, completedBy: null,
+      evidence: { feed: 'silent', sourceClockAt: silent.at, raw: silent.raw, output: silent.output } };
+
+    now += 150;
+    const coveredLater = { ...events.find((event) => event.type === 'inspection' && event.assetId === 'A17'),
+      assetId: 'E03' };
+    coveredLater.payload = { ...coveredLater.payload, feed: 'current',
+      info: { ...coveredLater.payload.info, assetId: coveredLater.assetId } };
+    await app.put(coveredLater);
+    assert.equal((await row(app)).feed, 'current');
+    assert.equal((await row(app)).coverageFollowupEligible, false);
+    assert.equal((await app.action(runId, 'E03', 'claim-coverage', owner)).status, 200);
+    assert.equal((await app.action(runId, 'E03', 'claim', other)).status, 200);
+    assert.equal((await app.action(runId, 'E03', 'finding', other, { finding: 'Inconclusive' })).status, 200);
+    assert.deepEqual((await row(app)).coverageFollowup, expected);
+    assert.equal((await app.action(runId, 'E03', 'finish-coverage', other, { outcome })).status, 409);
+    assert.equal((await app.action(runId, 'E03', 'finish-coverage', owner, { outcome: 'Checked' })).status, 400);
+    assert.equal((await app.action(runId, 'E03', 'finish-coverage', owner, { outcome })).status, 200);
+    expected = { ...expected, outcome, completedAt: now, completedBy: owner };
+    now += 150;
+    assert.equal((await app.action(runId, 'E03', 'finish-coverage', owner, { outcome })).status, 200);
+    assert.equal((await app.action(runId, 'E03', 'finish-coverage', owner, { outcome: 'Unable to verify' })).status, 409);
+    assert.deepEqual((await row(app)).coverageFollowup, expected);
+    assert.equal((await row(app)).finding, 'Inconclusive');
+  } finally {
+    await app.close();
+  }
+
+  const restarted = await openApp({ databasePath });
+  try {
+    assert.deepEqual((await row(restarted)).coverageFollowup, expected);
+    assert.equal((await row(restarted)).coverageFollowupEligible, false);
+    const newRun = 'coverage-followup-next';
+    for (const event of outputs(newRun, startAt + 1000).filter((item) => item.at <= startAt + 31_000)) {
+      await restarted.put(event);
+    }
+    assert.equal((await row(restarted, 'E03', newRun)).coverageFollowupEligible, true);
+    assert.equal((await row(restarted, 'E03', newRun)).coverageFollowup, null);
+  } finally {
+    await restarted.close();
   }
 });

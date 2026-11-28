@@ -1,3 +1,10 @@
+export function configuredScenario(variant = 'handover') {
+  if (!['handover', 'coverage-check', 'reschedule'].includes(variant)) {
+    throw new Error('SCENARIO must be handover, coverage-check or reschedule');
+  }
+  return variant;
+}
+
 export function scenario({
   runId, startAt, durationSeconds = 180, omitTemperature = false,
   variant = 'handover',
@@ -43,6 +50,12 @@ export function scenario({
       }
     }
     if (second > 0 && second % 5 === 0) push('clock', second);
+    if (variant === 'reschedule' && (second === 145 || second === 150)) {
+      push('schedule', second, {
+        assetId: 'A17', revision: second === 145 ? 2 : 1,
+        departureAt: startAt + (second === 145 ? 360_000 : 600_000), source: 'Simulated dispatch',
+      });
+    }
   }
   // Give the last complete bin its ordinary settlement allowance.
   const lastClock = Math.max(durationSeconds, Math.floor(durationSeconds / 30) * 30 + 10);

@@ -48,6 +48,8 @@ The input defaults to real cadence. For a short local iteration, add `-e PACE_MS
 
 To demo data-quality handling, run `docker compose --profile demo run --rm -e PACE_MS=25 -e SCENARIO=coverage-check input`. C11 qualifies despite its missing temperature. A sender step prevents A17 from qualifying, a conflicting B04 observation is flagged, D09’s reported code reaches the warning lane despite switch-only level coverage, and E03 stays silent. The primary demo and live verifier use the default `handover` scenario.
 
+For the departure revision demo, keep the same broker, board, transform, and sink running and start a fresh input with `docker compose --profile demo run --rm -e SCENARIO=reschedule input`. Both inspections qualify at 130 source seconds with C11 first. At 145 seconds the simulated dispatch update moves A17’s departure from minute 10 to minute 6. A17 becomes the next unassigned inspection. The stale update at 150 seconds leaves the new departure in place. B04’s reported P0217 arrives separately at 160 seconds. Use real pacing to see both queue states in the browser.
+
 ## What the operator sees
 
 The first settled window is at 130 event-seconds. C11 and A17 both show a decline of 1.08 percentage points. C11 leaves first and leads the unassigned list. B04 reports P0217 at 160 event-seconds. That handoff stays separate from the inspection queue. D09 has only a low/normal switch. E03 appears on the roster without any packets. The output and screen carry the run ID and original raw offsets.
@@ -58,9 +60,12 @@ The prototype stores human action separately from machine projections. It keeps 
 
 Use **Download handoff** to capture current owners, findings, warnings, and telemetry coverage as text. **Copy run link** opens the same run and selected truck for a reader who has board access. The link carries only the identifiers. In the evidence panel, **Decision trace** shows the closing record, sample offsets, derived record and the recorded wall-time stamps when available.
 
+The departure update shows both scheduled times and the revision’s Kafka records beside the original qualification evidence. The handoff includes the qualifying medians and sample bounds, the inspection and revision receipts, and any coverage follow-ups. For a rostered truck still silent after 30 source seconds, enter a display name and choose **Claim follow-up** under **Roster coverage**. The same owner can record an outcome and close it. Feed and inspection state continue to follow the telemetry and its separate workflow.
+
 ## Verify a fresh deployed run
 
 Run `npm run verify:live` with `BOARD_URL` set to the board origin and `APP_TOKEN` set in your environment. After it reports a baseline snapshot, start the real-time input with the default scenario. The verifier waits for both lanes to finish and checks the authored medians, 130/160 event-second decisions, roster coverage and raw offsets. Set `VERIFY_RAW_TOPIC` to your exact team topic to check the binding. To inspect a known run, use `npm run verify:live -- <run-id>`. A board-only check validates the reported records. Use the deployed Condense canvas and subscribe views for separate evidence of where those records were processed.
+Set `VERIFY_SCENARIO=reschedule` for the departure change. Start the verifier before the real-time source and leave both cases unclaimed until it has observed C11 first and then A17 first. A known run ID verifies the persisted evidence and reports whether the transition was observed during verification. See the [Condense upgrade steps](docs/condense.md#5-upgrade-the-running-condense-deployment) for the publish order and dashboard checks.
 
 ## Reproducibility and limits
 

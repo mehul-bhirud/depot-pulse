@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import KafkaJS from 'kafkajs';
-import { scenario } from './scenario.mjs';
+import { configuredScenario, scenario } from './scenario.mjs';
 import { createTransform } from './transform.mjs';
 
 const { Kafka, logLevel } = KafkaJS;
@@ -37,10 +37,9 @@ async function input(kafka, env, signal) {
   const topic = required(env, 'RAW_TOPIC');
   const pace = Number(env.PACE_MS ?? 1000);
   const durationSeconds = Number(env.DURATION_SECONDS ?? 180);
-  const variant = env.SCENARIO ?? 'handover';
   if (!Number.isInteger(pace) || pace < 0 || pace > 1000 || !Number.isInteger(durationSeconds)
     || durationSeconds < 5 || durationSeconds > 1180) throw new Error('Invalid source pace or duration');
-  if (!['handover', 'coverage-check'].includes(variant)) throw new Error('SCENARIO must be handover or coverage-check');
+  const variant = configuredScenario(env.SCENARIO ?? undefined);
   const producer = kafka.producer({ allowAutoTopicCreation: false });
   await producer.connect();
   try {

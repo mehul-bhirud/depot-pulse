@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#101e2d">
-  <title>Depot Pulse · Cooling inspection board</title>
+  <meta name="theme-color" content="#152538">
+  <title>Depot Pulse · Cooling inspection desk</title>
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -12,43 +12,80 @@
   <header class="masthead">
     <div class="masthead-inner">
       <div class="identity">
-        <p class="eyebrow"><span id="depot">Fleet depot</span><span class="simulation">Simulation</span></p>
-        <h1>Cooling inspection board</h1>
+        <p class="eyebrow"><span class="brand">Depot Pulse</span><span id="depot">Fleet depot</span><span class="simulation">Simulation</span></p>
+        <h1>Cooling inspection desk</h1>
       </div>
       <div class="run-status">
-        <span class="status" id="status" role="status">Connecting</span>
-        <p id="run-meta">Awaiting pipeline</p>
+        <div class="clock-readout">
+          <span>Source clock</span>
+          <strong id="source-clock">—</strong>
+          <small id="source-elapsed"></small>
+        </div>
+        <div class="run-readout">
+          <span class="status" id="status" role="status">Connecting</span>
+          <p id="run-meta">Awaiting pipeline</p>
+        </div>
       </div>
     </div>
   </header>
   <main>
-    <section id="summary" aria-label="Shift overview" class="summary" hidden></section>
-    <div class="toolbar">
-      <div class="filters">
-        <label>Simulation run <select id="run-select"><option value="">Latest</option></select></label>
-        <label>Your display name <input id="actor" maxlength="60" autocomplete="nickname" placeholder="e.g. Mira"></label>
+    <div class="command-strip">
+      <div class="toolbar">
+        <div class="filters">
+          <label>Simulation run <select id="run-select"><option value="">Latest</option></select></label>
+          <label>Your display name <input id="actor" maxlength="60" autocomplete="nickname" placeholder="e.g. Mira"></label>
+        </div>
+        <button type="button" id="export" hidden>Download handoff</button>
       </div>
-      <button type="button" id="export" hidden>Download handoff</button>
+      <nav id="summary" aria-label="Shift overview" class="summary" hidden>
+        <a class="summary-item" id="inspections-card" href="#inspection-title" data-jump="inspection-title">
+          <span class="summary-label">Open inspections</span>
+          <strong id="inspections-value">0</strong><small id="inspections-note"></small>
+        </a>
+        <a class="summary-item" id="warnings-card" href="#warnings-title" data-jump="warnings-title">
+          <span class="summary-label">Pending warnings</span>
+          <strong id="warnings-value">0</strong><small id="warnings-note"></small>
+        </a>
+        <a class="summary-item" id="feeds-card" href="#coverage-title" data-jump="coverage-title">
+          <span class="summary-label">Current feeds</span>
+          <strong id="feeds-value">0</strong><small id="feeds-note"></small>
+        </a>
+      </nav>
     </div>
     <p id="feedback" role="status" aria-live="polite" hidden></p>
     <section class="warnings panel" aria-labelledby="warnings-title">
-      <div class="heading"><h2 id="warnings-title">Overtemperature handoffs</h2><span class="counter" id="warning-count">0</span></div>
+      <div class="heading"><h2 id="warnings-title" tabindex="-1">Overtemperature handoffs</h2><span class="counter" id="warning-count">0</span></div>
       <div id="warnings"><p class="empty">Awaiting observations.</p></div>
     </section>
     <div class="workspace">
-      <div class="left">
-        <section class="panel" aria-labelledby="inspection-title">
-          <div class="heading"><h2 id="inspection-title">Additional inspections</h2><span class="counter" id="case-count">0</span></div>
-          <div id="inspections"><p class="empty">Awaiting qualifying observations.</p></div>
-        </section>
-        <section class="panel" aria-labelledby="coverage-title">
-          <div class="heading"><h2 id="coverage-title">Roster coverage</h2><span class="counter" id="roster-count">0</span></div>
-          <div id="roster"><p class="empty">Awaiting the run roster.</p></div>
-        </section>
-      </div>
+      <section class="panel inspection-panel" aria-labelledby="inspection-title">
+        <div class="heading"><h2 id="inspection-title" tabindex="-1">Additional inspections</h2><span class="counter" id="case-count">0</span></div>
+        <a class="dispatch-next" id="next-card" href="#inspection-title" data-jump="inspection-title" hidden>
+          <div class="next-body"><span class="next-label">Next inspection</span>
+            <strong id="next-value">—</strong><small id="next-note"></small>
+            <small class="next-change" id="next-change" hidden></small>
+          </div>
+          <span class="next-cta"><span id="next-cta-label">Open evidence</span> <span aria-hidden="true">→</span></span>
+        </a>
+        <div id="inspections"><p class="empty">Awaiting qualifying observations.</p></div>
+      </section>
       <section class="panel detail" id="evidence-panel" aria-labelledby="detail-title">
         <div class="heading"><h2 id="detail-title" tabindex="-1">Inspection evidence</h2></div>
         <div id="detail"><p class="empty">Select a qualifying truck to inspect the readings and record a finding.</p></div>
+      </section>
+      <section class="panel roster-panel" aria-labelledby="coverage-title">
+        <div class="heading roster-heading">
+          <div class="heading-title"><h2 id="coverage-title" tabindex="-1">Roster coverage</h2><span class="counter" id="roster-count">0</span></div>
+          <div class="roster-filters" id="roster-filters" role="group" aria-label="Filter roster coverage" hidden>
+            <button type="button" data-roster-filter="all" aria-pressed="true">All trucks</button>
+            <button type="button" data-roster-filter="gaps" aria-pressed="false">Feed gaps</button>
+          </div>
+        </div>
+        <div id="roster"><p class="empty">Awaiting the run roster.</p></div>
+        <section class="followup-panel" id="coverage-followup-panel" aria-labelledby="followup-title" hidden>
+          <h3 id="followup-title">Coverage follow-ups</h3>
+          <div id="coverage-followups"></div>
+        </section>
       </section>
     </div>
     <section class="panel delivery" id="delivery-panel" aria-labelledby="delivery-title" hidden>

@@ -3,6 +3,9 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 export const findings = ['Physical concern observed', 'Sensor/service explanation', 'No issue found', 'Inconclusive'];
+const coverageOutcomes = ['Telematics check requested', 'Manual inspection requested', 'Unable to verify'];
+const COVERAGE_GRACE_MS = 30_000;
+const MAX_RUN_MS = 20 * 60_000;
 const validId = value => typeof value === 'string' && /^[\w.-]{1,80}$/.test(value);
 const validTime = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 const lanes = ['inspection', 'warning'];
@@ -14,6 +17,27 @@ function validRecord(record) {
     && Number.isSafeInteger(record.partition) && record.partition >= 0
     && typeof record.topic === 'string' && !!record.topic
     && (record.kafkaTimestamp == null || validTime(record.kafkaTimestamp));
+}
+
+function sameRecordLocation(first, second) {
+  return first.topic === second.topic && first.partition === second.partition && first.offset === second.offset;
+}
+
+function validScheduleRevision(event) {
+  const { startAt, type, payload, raw, at } = event;
+  const revision = payload.scheduleRevision;
+  return ['coverage', 'inspection'].includes(type)
+    && revision && typeof revision === 'object' && !Array.isArray(revision)
+    && Object.keys(revision).length === 6
+    && Number.isSafeInteger(revision.revision) && revision.revision > 0
+    && (revision.previousDepartureAt === null || validTime(revision.previousDepartureAt))
+    && validTime(revision.departureAt) && revision.departureAt === payload.info.departureAt
+    && validTime(revision.revisedAt) && revision.revisedAt >= startAt && revision.revisedAt - startAt <= MAX_RUN_MS
+    && typeof revision.source === 'string' && revision.source.trim().length > 0 && revision.source.length <= 80
+    && validRecord(revision.raw) && revision.raw.topic === raw.topic && revision.raw.partition === raw.partition
+    && BigInt(revision.raw.offset) <= BigInt(raw.offset)
+    && Object.keys(revision.raw).every(key => ['topic', 'partition', 'offset', 'kafkaTimestamp'].includes(key))
+    && (!sameRecordLocation(revision.raw, raw) || revision.revisedAt === at);
 }
 
 export class HttpError extends Error {
@@ -57,6 +81,9 @@ function validateEvent(event) {
     || (type === 'inspection' && (!payload.first || !payload.latest)))) {
     throw new HttpError(400, 'Invalid inspection snapshot');
   }
+  if (Object.hasOwn(payload, 'scheduleRevision') && !validScheduleRevision(event)) {
+    throw new HttpError(400, 'Invalid schedule revision');
+  }
 }
 
 function carriesNewEvidence(event) {
@@ -68,6 +95,23 @@ function carriesNewEvidence(event) {
     return [payload.firstRaw?.offset, payload.lastRaw?.offset].includes(raw.offset);
   }
   return false;
+}
+
+function sourceClockAt(startAt, progress) {
+  return Math.max(startAt, ...progress.map(item => item.clockAt));
+}
+
+function coverageFollowupEligible(snapshot, inspectionClockAt, startAt) {
+  const { payload, raw, at } = snapshot;
+  if (payload.feed !== 'silent' || at - startAt < COVERAGE_GRACE_MS || at > inspectionClockAt) return false;
+  // Dispatch snapshots have the dispatch event time but use the transform's prior coverage clock.
+  return !payload.scheduleRevision || !sameRecordLocation(payload.scheduleRevision.raw, raw);
+}
+
+function viewCoverageFollowup(row) {
+  if (!row) return null;
+  return { owner: row.owner, claimedAt: row.claimed_at, outcome: row.outcome,
+    completedAt: row.completed_at, completedBy: row.completed_by, evidence: JSON.parse(row.evidence) };
 }
 
 function dataQuality(store, runId) {
@@ -91,6 +135,8 @@ function project(store, now, runId) {
   if (!run) return { run: null, runs, inspections: [], warnings: [], roster: [] };
   const records = store.prepare('SELECT asset, lane, kind, body, received FROM projection WHERE run = ?').all(run.id);
   const actions = new Map(store.prepare('SELECT * FROM actions WHERE run = ?').all(run.id).map(row => [row.asset, row]));
+  const followups = new Map(store.prepare('SELECT * FROM coverage_followups WHERE run = ?').all(run.id)
+    .map(row => [row.asset, viewCoverageFollowup(row)]));
   const deliveries = store.prepare(`
     SELECT asset, lane, CAST(raw_offset AS TEXT) AS raw_offset, received, output
     FROM evidence_deliveries WHERE run = ?
@@ -98,6 +144,16 @@ function project(store, now, runId) {
   const receipts = new Map(deliveries.map(({ asset, lane, raw_offset, received, output }) => [
     receiptKey(asset, lane, raw_offset), { receivedAt: received, output: output === null ? null : JSON.parse(output) },
   ]));
+  const revisionDeliveries = store.prepare(`
+    SELECT asset, body, received, output FROM schedule_revision_deliveries WHERE run = ?
+    ORDER BY revision DESC, raw_offset, raw_topic, raw_partition
+  `).all(run.id);
+  const revisions = new Map();
+  for (const { asset, body, received, output } of revisionDeliveries) {
+    if (!revisions.has(asset)) {
+      revisions.set(asset, { ...JSON.parse(body), receivedAt: received, output: output === null ? null : JSON.parse(output) });
+    }
+  }
   const receipt = (asset, lane, raw) => receipts.get(receiptKey(asset, lane, raw?.offset))
     ?? { receivedAt: null, output: null };
   const evidence = (asset, window) => window && { ...window, ...receipt(asset, 'inspection', window.qualifiedRaw) };
@@ -105,18 +161,29 @@ function project(store, now, runId) {
     const { payload, raw, output, processedAt } = JSON.parse(row.body);
     return { ...payload, lane: row.lane, raw, output: output ?? null, processedAt: processedAt ?? null, receivedAt: row.received };
   });
-  const clockAt = progress.length ? Math.max(...progress.map(item => item.clockAt)) : run.start_at;
+  const clockAt = sourceClockAt(run.start_at, progress);
+  const inspectionClockAt = progress.find(item => item.lane === 'inspection')?.clockAt ?? run.start_at;
   const complete = lanes.every(lane => progress.some(item => item.lane === lane && item.status === 'finished'));
   const state = complete ? 'finished' : runs[0].id !== run.id ? 'interrupted'
     : lanes.every(lane => progress.some(item => item.lane === lane && now - item.receivedAt <= 15_000))
       ? 'live' : 'delivery unconfirmed';
   const roster = records.filter(record => record.asset && record.lane === 'inspection').map(record => {
-    const { payload, raw, output, processedAt, ruleVersion } = JSON.parse(record.body);
+    const snapshot = JSON.parse(record.body);
+    const { payload, raw, output, processedAt, ruleVersion } = snapshot;
     const action = actions.get(record.asset);
-    return { ...payload, first: evidence(record.asset, payload.first), latest: evidence(record.asset, payload.latest),
+    const followup = followups.get(record.asset) ?? null;
+    const recorded = revisions.get(record.asset);
+    const announced = payload.scheduleRevision;
+    const scheduleRevision = recorded && (!announced || recorded.revision >= announced.revision) ? recorded
+      : announced && { ...announced, output: null, receivedAt: null };
+    return { ...payload,
+      ...(scheduleRevision && { scheduleRevision, info: { ...payload.info, departureAt: scheduleRevision.departureAt } }),
+      first: evidence(record.asset, payload.first), latest: evidence(record.asset, payload.latest),
       raw, output: output ?? null, processedAt: processedAt ?? null, receivedAt: record.received,
       ruleVersion, owner: action?.owner ?? null, claimedAt: action?.claimed_at ?? null,
-      finding: action?.finding ?? null, findingBy: action?.finding_by ?? null, foundAt: action?.found_at ?? null };
+      finding: action?.finding ?? null, findingBy: action?.finding_by ?? null, foundAt: action?.found_at ?? null,
+      coverageFollowupEligible: !followup && coverageFollowupEligible(snapshot, inspectionClockAt, run.start_at),
+      coverageFollowup: followup };
   }).sort((a, b) => a.info.assetId.localeCompare(b.info.assetId));
   const rank = row => row.info.departureAt === null ? 1 : row.info.departureAt <= clockAt ? 2 : 0;
   const inspections = roster.filter(row => row.first).sort((a, b) =>
@@ -162,9 +229,18 @@ export function createStore(databasePath, now = Date.now) {
       run TEXT, asset TEXT, lane TEXT, raw_offset INTEGER, received INTEGER NOT NULL, output TEXT,
       PRIMARY KEY (run, asset, lane, raw_offset)
     );
+    CREATE TABLE IF NOT EXISTS schedule_revision_deliveries (
+      run TEXT, asset TEXT, raw_topic TEXT, raw_partition INTEGER, raw_offset INTEGER,
+      revision INTEGER NOT NULL, body TEXT NOT NULL, received INTEGER NOT NULL, output TEXT,
+      PRIMARY KEY (run, asset, raw_topic, raw_partition, raw_offset)
+    );
     CREATE TABLE IF NOT EXISTS actions (
       run TEXT, asset TEXT, owner TEXT, claimed_at INTEGER, finding TEXT, finding_by TEXT,
       found_at INTEGER, ack_by TEXT, ack_at INTEGER, PRIMARY KEY (run, asset)
+    );
+    CREATE TABLE IF NOT EXISTS coverage_followups (
+      run TEXT, asset TEXT, owner TEXT NOT NULL, claimed_at INTEGER NOT NULL, outcome TEXT,
+      completed_at INTEGER, completed_by TEXT, evidence TEXT NOT NULL, PRIMARY KEY (run, asset)
     );
   `);
   const putRun = db.prepare('INSERT OR IGNORE INTO runs VALUES (?, ?)');
@@ -176,10 +252,21 @@ export function createStore(databasePath, now = Date.now) {
       OR (excluded.raw_offset = projection.raw_offset AND excluded.sub_index > projection.sub_index)
   `);
   const putNotice = db.prepare('INSERT OR IGNORE INTO notices VALUES (?, ?, ?, ?, ?)');
-  const putReceipt = db.prepare('INSERT OR IGNORE INTO evidence_deliveries VALUES (?, ?, ?, ?, ?, ?)');
+  const putReceipt = db.prepare(`INSERT OR IGNORE INTO evidence_deliveries
+    (run, asset, lane, raw_offset, received, output) VALUES (?, ?, ?, ?, ?, ?)`);
+  const putRevisionReceipt = db.prepare(`INSERT OR IGNORE INTO schedule_revision_deliveries
+    (run, asset, raw_topic, raw_partition, raw_offset, revision, body, received, output)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const getRun = db.prepare('SELECT start_at FROM runs WHERE id = ?');
   const getAction = db.prepare('SELECT * FROM actions WHERE run = ? AND asset = ?');
-  const getProjection = db.prepare('SELECT kind FROM projection WHERE run = ? AND asset = ? AND lane = ?');
+  const getProjection = db.prepare('SELECT kind, body FROM projection WHERE run = ? AND asset = ? AND lane = ?');
+  const getInspectionClock = db.prepare(`SELECT json_extract(body, '$.payload.clockAt') AS clockAt
+    FROM projection WHERE run = ? AND asset = '' AND lane = 'inspection' AND kind = 'progress'`);
+  const getFollowup = db.prepare('SELECT * FROM coverage_followups WHERE run = ? AND asset = ?');
+  const claimFollowup = db.prepare(`INSERT INTO coverage_followups (run, asset, owner, claimed_at, evidence)
+    VALUES (?, ?, ?, ?, ?)`);
+  const finishFollowup = db.prepare(`UPDATE coverage_followups SET outcome=?, completed_by=?, completed_at=?
+    WHERE run=? AND asset=? AND owner=? AND outcome IS NULL`);
   const ensureAction = db.prepare('INSERT OR IGNORE INTO actions (run, asset) VALUES (?, ?)');
   const claim = db.prepare('UPDATE actions SET owner=?, claimed_at=? WHERE run=? AND asset=? AND owner IS NULL');
   const finish = db.prepare(`UPDATE actions SET finding=?, finding_by=?, found_at=?
@@ -208,9 +295,14 @@ export function createStore(databasePath, now = Date.now) {
         if (event.type === 'notice') {
           return Number(putNotice.run(event.runId, event.assetId, offset, event.index, event.payload.reason ?? 'Data issue').changes) > 0;
         }
+        const revision = event.payload.scheduleRevision;
+        const output = event.output ? JSON.stringify(event.output) : null;
+        if (revision && sameRecordLocation(revision.raw, event.raw)) {
+          putRevisionReceipt.run(event.runId, event.assetId, event.raw.topic, event.raw.partition, offset,
+            revision.revision, JSON.stringify({ ...revision, raw: event.raw }), receivedAt, output);
+        }
         if (carriesNewEvidence(event)) {
-          putReceipt.run(event.runId, event.assetId, event.lane, offset, receivedAt,
-            event.output ? JSON.stringify(event.output) : null);
+          putReceipt.run(event.runId, event.assetId, event.lane, offset, receivedAt, output);
         }
         return Number(putProjection.run(event.runId, event.assetId ?? '', event.lane, event.type,
           offset, event.index, JSON.stringify(event), receivedAt).changes) > 0;
@@ -218,14 +310,37 @@ export function createStore(databasePath, now = Date.now) {
     },
     board(runId) { return project(db, now(), runId); },
     act(input) {
-      const { runId, assetId, action, finding } = input ?? {};
+      const { runId, assetId, action, finding, outcome } = input ?? {};
       const actor = typeof input?.actor === 'string' ? input.actor.trim() : '';
       if (!validId(runId) || !validId(assetId) || !actor || actor.length > 60
-        || !['claim', 'finding', 'acknowledge'].includes(action)
-        || (action === 'finding' && !findings.includes(finding))) throw new HttpError(400, 'Invalid action');
+        || !['claim', 'finding', 'acknowledge', 'claim-coverage', 'finish-coverage'].includes(action)
+        || (action === 'finding' && !findings.includes(finding))
+        || (action === 'finish-coverage' && !coverageOutcomes.includes(outcome))) throw new HttpError(400, 'Invalid action');
       return transaction(() => {
         const lane = action === 'acknowledge' ? 'warning' : 'inspection';
-        if (getProjection.get(runId, assetId, lane)?.kind !== lane) throw new HttpError(404, 'Case unavailable');
+        const projection = getProjection.get(runId, assetId, lane);
+        if (action === 'claim-coverage' || action === 'finish-coverage') {
+          if (!projection) throw new HttpError(404, 'Case unavailable');
+          const existing = getFollowup.get(runId, assetId);
+          if (action === 'claim-coverage') {
+            if (existing?.owner === actor) return viewCoverageFollowup(existing);
+            if (existing) throw new HttpError(409, `Already claimed by ${existing.owner}`);
+            const snapshot = JSON.parse(projection.body);
+            const startAt = getRun.get(runId).start_at;
+            const inspectionClockAt = getInspectionClock.get(runId)?.clockAt ?? startAt;
+            if (!coverageFollowupEligible(snapshot, inspectionClockAt, startAt)) {
+              throw new HttpError(409, 'Coverage follow-up unavailable');
+            }
+            const { payload, raw, output, at } = snapshot;
+            const evidence = { feed: payload.feed, sourceClockAt: at, raw, output: output ?? null };
+            claimFollowup.run(runId, assetId, actor, now(), JSON.stringify(evidence));
+          } else if (!(existing?.outcome === outcome && existing.completed_by === actor)
+            && !finishFollowup.run(outcome, actor, now(), runId, assetId, actor).changes) {
+            throw new HttpError(409, 'Only the owner can record one coverage outcome');
+          }
+          return viewCoverageFollowup(getFollowup.get(runId, assetId));
+        }
+        if (projection?.kind !== lane) throw new HttpError(404, 'Case unavailable');
         ensureAction.run(runId, assetId);
         const existing = getAction.get(runId, assetId);
         if (action === 'acknowledge') acknowledge.run(actor, now(), runId, assetId);

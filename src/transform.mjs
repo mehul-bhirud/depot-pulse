@@ -79,6 +79,7 @@ function assetState(info) {
   return {
     info, open: new Map(), bins: [], previous: null, lastAt: null, lastCodeAt: null,
     first: null, latest: null, warning: null, issue: null,
+    scheduleRevision: null, seenRevisions: new Set(),
   };
 }
 
@@ -89,7 +90,8 @@ function coverage(asset, clockAt) {
     : cadenceSeconds !== 2 ? 'unsupported'
       : asset.first ? 'qualified' : asset.bins.length === 4 ? 'evaluated' : 'collecting';
   return { info: asset.info, feed, level, lastAt: asset.lastAt, lastCodeAt: asset.lastCodeAt,
-    validBins: asset.bins.length, issue: asset.issue, first: asset.first, latest: asset.latest };
+    validBins: asset.bins.length, issue: asset.issue, first: asset.first, latest: asset.latest,
+    ...(asset.scheduleRevision ? { scheduleRevision: asset.scheduleRevision } : {}) };
 }
 
 export function createTransform({ now = Date.now } = {}) {
@@ -159,9 +161,25 @@ export function createTransform({ now = Date.now } = {}) {
         progress(active.ended ? 'finished' : 'running');
         return derived;
       }
-      if (event.type !== 'reading' || event.at > active.clockAt + 10_000) return derived;
       const asset = active.assets.get(event.assetId);
       if (!asset) return derived;
+      if (event.type === 'schedule') {
+        const { revision, departureAt, source } = event;
+        if (!Number.isSafeInteger(revision) || revision <= 0 || !time(departureAt)
+          || typeof source !== 'string' || !source.trim() || source.length > 80
+          || asset.seenRevisions.has(revision)) return derived;
+        asset.seenRevisions.add(revision);
+        if (revision < (asset.scheduleRevision?.revision ?? 0)) {
+          emit('inspection', 'notice', event.assetId, { reason: 'Stale departure revision' });
+          return derived;
+        }
+        asset.scheduleRevision = { revision, previousDepartureAt: asset.info.departureAt,
+          departureAt, revisedAt: event.at, source, raw };
+        asset.info = { ...asset.info, departureAt };
+        emit('inspection', asset.first ? 'inspection' : 'coverage', event.assetId, coverage(asset, active.clockAt));
+        return derived;
+      }
+      if (event.type !== 'reading' || event.at > active.clockAt + 10_000) return derived;
       const bin = Math.floor((event.at - active.startAt) / BIN_MS);
       const previous = active.seen.get(event.seq);
       const signature = JSON.stringify([event.at, event.assetId, event.levelPct, event.rpm, event.tempC,
