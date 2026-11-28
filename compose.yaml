@@ -1,0 +1,153 @@
+# Local rehearsal only. Kafka stays on the private Compose network.
+x-app: &app
+  build: .
+  image: ${COMPOSE_PROJECT_NAME:-cooling-inspection}-app:local
+  init: true
+
+x-kafka: &kafka
+  KAFKA_BROKERS: broker:9092
+  RAW_TOPIC: local-cooling-raw
+  INSPECTION_TOPIC: local-cooling-inspection
+  WARNING_TOPIC: local-cooling-warning
+
+x-group-health: &group-health
+  # A container must join its Kafka group before the source publishes START.
+  test:
+    - CMD
+    - node
+    - -e
+    - >-
+      const {Kafka,logLevel}=require('kafkajs');
+      const admin=new Kafka({brokers:[process.env.KAFKA_BROKERS],logLevel:logLevel.NOTHING,retry:{retries:0}}).admin();
+      (async()=>{
+        await admin.connect();
+        try {
+          if(process.env.APP_INGEST_URL) {
+            const health=new URL('/health',process.env.APP_INGEST_URL);
+            if(!(await fetch(health)).ok) throw Error('Board unavailable');
+          }
+          await admin.listTopics();
+          const {groups}=await admin.describeGroups([process.env.READINESS_GROUP]);
+          if(groups[0]?.state!=='Stable'||groups[0]?.members.length!==1)process.exitCode=1;
+        } finally {
+          await admin.disconnect();
+        }
+      })().catch(()=>process.exitCode=1);
+  interval: 3s
+  timeout: 4s
+  retries: 15
+  start_period: 5s
+
+services:
+  broker:
+    image: apache/kafka:4.1.2
+    environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://broker:9092
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@broker:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_HEAP_OPTS: -Xms128m -Xmx256m
+    healthcheck:
+      test: [CMD, /opt/kafka/bin/kafka-topics.sh, --bootstrap-server, "broker:9092", --list]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+
+  topics:
+    <<: *app
+    depends_on:
+      broker:
+        condition: service_healthy
+    environment: *kafka
+    command:
+      - node
+      - -e
+      - >-
+        const {Kafka}=require('kafkajs');
+        const admin=new Kafka({brokers:[process.env.KAFKA_BROKERS]}).admin();
+        (async()=>{
+          await admin.connect();
+          try {
+            const topics=['RAW_TOPIC','INSPECTION_TOPIC','WARNING_TOPIC']
+              .map(key=>({topic:process.env[key],numPartitions:1,replicationFactor:1}));
+            await admin.createTopics({waitForLeaders:true,topics});
+          } finally {
+            await admin.disconnect();
+          }
+        })().catch(error=>{console.error(error);process.exitCode=1;});
+
+  board:
+    <<: *app
+    ports:
+      - "127.0.0.1:${COOLING_PORT:-3000}:3000"
+    environment:
+      COMPONENT: web
+      WEB_HOST: "0.0.0.0"
+      APP_TOKEN: local-board-password
+      SINK_TOKEN: local-sink-password
+    volumes:
+      - board-data:/app/data
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1;}).catch(()=>process.exitCode=1);"]
+      interval: 3s
+      timeout: 4s
+      retries: 10
+
+  transform:
+    <<: *app
+    depends_on:
+      topics:
+        condition: service_completed_successfully
+    environment:
+      <<: *kafka
+      COMPONENT: transform
+      TRANSFORM_GROUP: local-cooling-transform
+      READINESS_GROUP: local-cooling-transform
+    healthcheck: *group-health
+
+  sink:
+    <<: *app
+    # The shared namespace keeps local HTTP on loopback, as required by the sink.
+    network_mode: service:board
+    depends_on:
+      board:
+        condition: service_healthy
+        restart: true
+      topics:
+        condition: service_completed_successfully
+    environment:
+      <<: *kafka
+      COMPONENT: sink
+      SINK_GROUP: local-cooling-sink
+      READINESS_GROUP: local-cooling-sink
+      APP_INGEST_URL: http://127.0.0.1:3000/api/events
+      SINK_TOKEN: local-sink-password
+    healthcheck: *group-health
+
+  input:
+    <<: *app
+    profiles: [demo]
+    depends_on:
+      transform:
+        condition: service_healthy
+      sink:
+        condition: service_healthy
+    environment:
+      <<: *kafka
+      COMPONENT: input
+      INPUT_ONCE: "true"
+      PACE_MS: "${COOLING_PACE_MS:-1000}"
+
+volumes:
+  board-data:

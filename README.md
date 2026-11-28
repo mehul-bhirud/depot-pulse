@@ -1,0 +1,69 @@
+# Depot Pulse
+
+A simulated depot dispatch workflow. A Condense transform turns incoming truck telemetry into a departure-ordered inspection queue and a separate P0217 handoff. The board compares qualifying windows, explains roster coverage, records inspection ownership and findings, and exports a timestamped shift handoff. The decision trace ties the window to the raw Kafka record and the record delivered to the board.
+
+| Stage | Placement | Responsibility |
+| --- | --- | --- |
+| Input | Condense custom input connector | Publishes five-truck roster, observations and clock at live cadence |
+| Transform | Condense custom transform | Settles event-time bins, validates coverage, detects declines and routes observed P0217 immediately |
+| Output | Condense custom output connector | Delivers derived records to the app over authenticated HTTPS |
+| Board | Node 24 web service and SQLite on persistent disk | Renders derived evidence and stores claims, findings and warning acknowledgments |
+
+Original readings → raw Kafka topic → Condense transform → inspection and warning Kafka topics → Condense sink → SQLite board.
+
+## Run a local preview
+
+Use Node.js 24 or later. Run these commands in this folder.
+
+```powershell
+npm ci
+npm test
+npm run evaluate
+npm start
+```
+
+In a separate terminal in the same folder run `npm run demo`, then open [localhost:3000](http://127.0.0.1:3000/). The board identifies this accelerated preview as a **local trial**. It uses the production transform and HTTP intake and runs without Kafka. Enter a display name, claim C11, and record a finding. Use a different name in a second browser context to check independent ownership.
+
+`npm test` runs temporal and durable API tests. To include the real client-to-broker integration test, give the test a **disposable local broker that allows creation of test topics**. It will create uniquely named test resources. Do not point it at the event broker.
+
+```powershell
+$env:COOLING_TEST_KAFKA = '127.0.0.1:39092'
+npm test
+```
+
+For the event deployment follow [Condense and Kafka setup](docs/condense.md). The same image runs each role through the `COMPONENT` environment variable.
+
+## Rehearse the four services in Docker
+
+From this folder with Docker Desktop running, start the web board, Kafka, transform and sink. Compose provisions the three private Kafka topics and waits for the two consumer groups before it starts the source.
+
+```powershell
+docker compose up -d --build board transform sink
+docker compose --profile demo run --rm input
+```
+
+Open [the Docker rehearsal board](http://127.0.0.1:3000/) with any username and password `local-board-password`. Use `COOLING_PORT` if port 3000 is occupied. This Compose configuration is for local rehearsal and publishes the board on loopback. It persists SQLite across board restarts. `docker compose down` stops the rehearsal and keeps the data volume.
+
+The input defaults to real cadence. For a short local iteration, add `-e PACE_MS=25` before `input` in the second command. Time shown as the **source clock** still follows the event timestamps. **Kafka to board** uses the recorded Kafka and receipt clocks. The board reports unavailable clock alignment when those timestamps imply negative elapsed time. Use the source clock for the decision timing and verify clock synchronization before quoting transport latency.
+
+To demo data-quality handling, run `docker compose --profile demo run --rm -e PACE_MS=25 -e SCENARIO=coverage-check input`. C11 qualifies despite its missing temperature. A sender step prevents A17 from qualifying, a conflicting B04 observation is flagged, D09’s reported code reaches the warning lane despite switch-only level coverage, and E03 stays silent. The primary demo and live verifier use the default `handover` scenario.
+
+## What the operator sees
+
+The first settled window is at 130 event-seconds. C11 and A17 both show a decline of 1.08 percentage points. C11 leaves first and leads the unassigned list. B04 reports P0217 at 160 event-seconds. That handoff stays separate from the inspection queue. D09 has only a low/normal switch. E03 appears on the roster without any packets. The output and screen carry the run ID and original raw offsets.
+
+The transform requires four adjacent 30-second bins, at least ten distinct running level samples spanning 20 seconds in each, a decline of at least 0.20 percentage points per median step and 1.00 overall. A ten-second observation-time allowance precedes settlement. Temperature is displayed as context. Trend detection requires continuous numeric level, so switch-only fleets have limited coverage. A sender step above two percentage points breaks the eligible history. A late sample cannot rewrite an already settled bin. A reported code goes through immediately.
+
+The prototype stores human action separately from machine projections. It keeps one case of each kind per truck per run. Conditional database writes prevent two owners from claiming the same truck. The prototype uses a shared board password and self-entered display names. A deployment restart requires a new run. After 15 wall-seconds without progressing output the board shows delivery unconfirmed. A run can be preserved for review.
+
+Use **Download handoff** to capture current owners, findings, warnings, and telemetry coverage as text. **Copy run link** opens the same run and selected truck for a reader who has board access. The link carries only the identifiers. In the evidence panel, **Decision trace** shows the closing record, sample offsets, derived record and the recorded wall-time stamps when available.
+
+## Verify a fresh deployed run
+
+Run `npm run verify:live` with `BOARD_URL` set to the board origin and `APP_TOKEN` set in your environment. After it reports a baseline snapshot, start the real-time input with the default scenario. The verifier waits for both lanes to finish and checks the authored medians, 130/160 event-second decisions, roster coverage and raw offsets. Set `VERIFY_RAW_TOPIC` to your exact team topic to check the binding. To inspect a known run, use `npm run verify:live -- <run-id>`. A board-only check validates the reported records. Use the deployed Condense canvas and subscribe views for separate evidence of where those records were processed.
+
+## Reproducibility and limits
+
+`src/scenario.mjs` owns deterministic synthetic fixtures. `npm run evaluate` compares the rule with earliest departure, reported-code-only and the discarded thermal gate at the same time, including identical observations with different assumed technician findings. The fixture outcomes are examples. The implementation does not diagnose fluid loss or authorize dispatch. Routine fleet checks still apply. The original research inspected the [public Condense simulator](https://github.com/condense-io/condense-data-simulator/blob/182570dbc1ef3cec513bffc227219959038f0799/utils/vehicleHealthAndMaintenance.js). The fixture creates its own observations and imports no simulator code.
+
+The repository uses KafkaJS under its upstream license. AI assistance was used for research, design, source, tests and review. Verify deployment evidence with the team’s running workspace and preserve that evidence with the submitted commit. [Official Configure rules](https://mcp-zeliot-bucket.s3.ap-south-1.amazonaws.com/condense+website/Configure-2026-Official-Rules-v-1.pdf)

@@ -1,0 +1,59 @@
+# Condense and Kafka setup
+
+Use the private team workspace and the event Kafka settings from onboarding. The values below refer to this project. Match the actual broker listener, security protocol and team prefix supplied by the organizers.
+
+## 1. Give the board a reachable HTTPS URL
+
+- Push the contents of the `cooling-inspection` folder to the GitHub repository used for import so `Dockerfile` and `package-lock.json` are at its root.
+- Deploy that Dockerfile as a web service on your chosen host with public HTTPS and a persistent disk writable by the container user. Set `COMPONENT=web`, `WEB_HOST=0.0.0.0`, the host’s assigned `PORT` (3000 if configurable), `DATABASE_PATH` to a path on the mounted disk, and distinct long random `APP_TOKEN` and `SINK_TOKEN` values. A valid public check is `https://your-board/health`. The board uses HTTP Basic over HTTPS, with any username and the `APP_TOKEN` password. Keep tokens in the relevant secret configuration. Display names are attribution for the simulated workflow.
+- Set the sink destination to `https://your-board/api/events`. Provide `SINK_TOKEN` only to the web service and the Condense output connector. If using a Linux bind mount, the image runs as the standard Node image user, UID 1000.
+
+## 2. Set up the assigned Kafka connection
+
+1. In the Kafka manager supplied for your team, create the three topics below. Add your exact assigned prefix, including its separator if supplied, to each name. Use **one partition for each topic** and the event-approved replication and retention settings. Keep the whole short run available. Retain the broker endpoint and security settings from the organizer.
+2. Ensure the team broker principal can describe and write the topics used by each producer, read the appropriate topics for each consumer, and join and commit in the two consumer groups below. The transform reads the raw topic’s end offset when it starts. Topic Describe access on the raw topic allows that check. Use the assigned permissions and get help from the event workspace administrators if the controls are restricted. Kafka consumer applications create their groups by joining.
+3. If your workspace uses the Broker Registry, open **Settings → Manage → Broker Registry** and add or select the event Kafka connection. The deployment also needs its runtime environment variables. Verify the bootstrap address and credentials in the workspace before deploying. [Broker Registry](https://docs.condense.io/condense/v3.0.0/broker-registry/overview) · [Kafka ACLs](https://docs.condense.io/condense/v3.0.0/security-and-compliance/access-control-list)
+
+| Resource | Name after your prefix |
+| --- | --- |
+| Raw topic | `cooling-raw` |
+| Inspection topic | `cooling-inspection` |
+| Warning topic | `cooling-warning` |
+| Transform group | `cooling-transform` |
+| Sink group | `cooling-sink` |
+
+For example, an assigned prefix of `team42-` gives `team42-cooling-raw`. Apply this to **topics and group IDs**. Use the same exact topic names in runtime variables and in the Condense canvas bindings.
+
+## 3. Import, publish and deploy
+
+Create Git-backed applications in your team workspace, using the same repository. Build the Docker image and publish each as its appropriate category. A workspace Admin or Maintainer can publish and deploy under the v3 role model. The target deployment runtime must use the repository-root Dockerfile and set `COMPONENT` for the chosen role. Keep exactly **one active replica** of each pipeline role. [Custom app lifecycle](https://docs.condense.io/condense/v3.0.0/custom-application/write-code-in-the-browser-ide) · [Building a pipeline](https://docs.condense.io/overview/build-your-first-pipeline)
+
+Set these shared Kafka variables on all three roles.
+
+| Runtime key | Value |
+| --- | --- |
+| `KAFKA_BROKERS` | Assigned bootstrap `host:port`. Comma-separate multiple addresses. |
+| `KAFKA_SSL` | `true` for a TLS listener or `false` for the specific plaintext event listener if assigned |
+| `KAFKA_MECHANISM` | Assigned SASL mechanism in lowercase, such as `scram-sha-512`. Omit for an unauthenticated local development broker. |
+| `KAFKA_USERNAME`, `KAFKA_PASSWORD` | Assigned credentials, in the deployment’s secret configuration |
+
+| Deployment order | Category and topic bindings | Additional runtime variables |
+| --- | --- | --- |
+| **1. Sink** | Custom **Output Connector**, consumes inspection and warning | `COMPONENT=sink`, `INSPECTION_TOPIC`, `WARNING_TOPIC`, `SINK_GROUP`, `APP_INGEST_URL`, `SINK_TOKEN` |
+| **2. Transform** | Custom **Transform**, consumes raw and publishes inspection and warning | `COMPONENT=transform`, `RAW_TOPIC`, `INSPECTION_TOPIC`, `WARNING_TOPIC`, `TRANSFORM_GROUP` |
+| **3. Input** | Custom **Input Connector**, publishes raw | `COMPONENT=input`, `RAW_TOPIC`. Defaults to real-time pacing. Restart this deployment to start a new run. |
+
+If the sink deployment form accepts only one input, deploy the same sink image twice. Set `SINK_TOPICS` to one topic per deployment and use distinct prefixed `SINK_GROUP` values. If your transform deployment form supports only one output topic, set both output variables to the same decision topic and bind the same name in the transform and sink. The transform still emits distinct inspection and warning event records. Use one matching configuration for the whole run.
+
+## 4. Verify the first record end to end
+
+1. Wait for the sink and transform logs to report that their consumer groups joined. Then start the input. For a short connectivity check only, deploy it with `DURATION_SECONDS=15` and confirm the roster and progressing clocks reach the board. Remove that setting and restart the input for the full demonstration.
+2. Check the connected canvas. Use the topic subscribe/test view to capture an original event with its run ID and raw offset, then find the same run ID and raw provenance in the corresponding derived output and the app. Use a distinct prefixed group for dashboard inspection if requested. Do not publish ad hoc data to the derived topics. Wait 130 source seconds for C11 and A17 and 160 source seconds for the B04 warning. An end marker finishes the replay.
+3. If the board has no fresh run, check whether the raw topic receives records, whether the transform has joined and published, and whether the sink logs show a successful connection, authentication failure, or destination rejection. The transform begins at the raw topic’s end offset observed at startup and needs a new source start after joining. A restart of the transform requires restarting the input afterward.
+4. If Condense outbound HTTPS is unavailable, run the same sink from the application’s host only if the organizer allows external broker access and the assigned endpoint is reachable from that host. In that setup the Condense transform still creates and routes the decisions. If neither network path works, ask the organizer for a supported route.
+
+### Capture evidence for review
+
+Start `npm run verify:live` from the project folder with `BOARD_URL`, `APP_TOKEN` and `VERIFY_RAW_TOPIC` set locally. Start the input after the verifier prints its fresh-run prompt. Keep `SCENARIO=handover` and real pacing for this verification. The report identifies the run and the closing and warning offsets to inspect in Condense. In the board, open **Decision trace** for C11 and capture the raw closing record and derived topic position. The **Pipeline delivery** section shows that both outputs reached the same run. Keep the two event-time claims separate from the measured wall-clock transport time.
+
+Private-workspace role assignments, broker listener access, quotas and public HTTPS egress must be confirmed in the actual event workspace. The local integration test exercises Apache Kafka and the application but uses a loopback broker.

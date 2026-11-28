@@ -1,0 +1,18 @@
+{
+  "name": "cooling-inspection",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "demo": "node src/demo.mjs",
+    "input": "node src/pipeline.mjs input",
+    "transform": "node src/pipeline.mjs transform",
+    "sink": "node src/pipeline.mjs sink",
+    "evaluate": "node src/evaluate.mjs",
+    "verify:live": "node scripts/verify-live.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": { "kafkajs": "2.2.4" }
+}

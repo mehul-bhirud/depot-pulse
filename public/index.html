@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101e2d">
+  <title>Depot Pulse · Cooling inspection board</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="identity">
+        <p class="eyebrow"><span id="depot">Fleet depot</span><span class="simulation">Simulation</span></p>
+        <h1>Cooling inspection board</h1>
+      </div>
+      <div class="run-status">
+        <span class="status" id="status" role="status">Connecting</span>
+        <p id="run-meta">Awaiting pipeline</p>
+      </div>
+    </div>
+  </header>
+  <main>
+    <section id="summary" aria-label="Shift overview" class="summary" hidden></section>
+    <div class="toolbar">
+      <div class="filters">
+        <label>Simulation run <select id="run-select"><option value="">Latest</option></select></label>
+        <label>Your display name <input id="actor" maxlength="60" autocomplete="nickname" placeholder="e.g. Mira"></label>
+      </div>
+      <button type="button" id="export" hidden>Download handoff</button>
+    </div>
+    <p id="feedback" role="status" aria-live="polite" hidden></p>
+    <section class="warnings panel" aria-labelledby="warnings-title">
+      <div class="heading"><h2 id="warnings-title">Overtemperature handoffs</h2><span class="counter" id="warning-count">0</span></div>
+      <div id="warnings"><p class="empty">Awaiting observations.</p></div>
+    </section>
+    <div class="workspace">
+      <div class="left">
+        <section class="panel" aria-labelledby="inspection-title">
+          <div class="heading"><h2 id="inspection-title">Additional inspections</h2><span class="counter" id="case-count">0</span></div>
+          <div id="inspections"><p class="empty">Awaiting qualifying observations.</p></div>
+        </section>
+        <section class="panel" aria-labelledby="coverage-title">
+          <div class="heading"><h2 id="coverage-title">Roster coverage</h2><span class="counter" id="roster-count">0</span></div>
+          <div id="roster"><p class="empty">Awaiting the run roster.</p></div>
+        </section>
+      </div>
+      <section class="panel detail" id="evidence-panel" aria-labelledby="detail-title">
+        <div class="heading"><h2 id="detail-title" tabindex="-1">Inspection evidence</h2></div>
+        <div id="detail"><p class="empty">Select a qualifying truck to inspect the readings and record a finding.</p></div>
+      </section>
+    </div>
+    <section class="panel delivery" id="delivery-panel" aria-labelledby="delivery-title" hidden>
+      <div class="heading"><h2 id="delivery-title">Pipeline delivery</h2><button type="button" id="share">Copy run link</button></div>
+      <div id="delivery"></div>
+    </section>
+    <footer>Simulated vehicles and findings. Continue the fleet’s routine pre-trip procedures.</footer>
+  </main>
+</body>
+</html>
