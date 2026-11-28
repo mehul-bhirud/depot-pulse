@@ -2,10 +2,13 @@ name: Publish Condense image
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/container.yml
+    inputs:
+      source_version:
+        description: Existing registry version to reuse (leave blank to build)
+        type: string
+      target_versions:
+        description: Comma-separated Condense versions to create when reusing an image
+        type: string
 
 permissions:
   contents: read
@@ -17,10 +20,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out the exact revision
+        if: inputs.source_version == ''
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Build and publish the Linux image
+        if: inputs.source_version == ''
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: |
@@ -38,3 +43,27 @@ jobs:
           docker buildx imagetools create --tag "$repository:$version" --tag "$repository:latest" "$image"
           docker logout ghcr.io
           printf 'Published `%s` and Condense version `%s:%s`\n' "$image" "$repository" "$version" >> "$GITHUB_STEP_SUMMARY"
+      - name: Reuse an existing image for additional Condense applications
+        if: inputs.source_version != ''
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          SOURCE_VERSION: ${{ inputs.source_version }}
+          TARGET_VERSIONS: ${{ inputs.target_versions }}
+        run: |
+          set -euo pipefail
+          version_pattern='[0-9]+\.[0-9]+\.[0-9]+'
+          versions_pattern="^${version_pattern}(,${version_pattern})*$"
+          [[ "$SOURCE_VERSION" =~ ^$version_pattern$ && "$TARGET_VERSIONS" =~ $versions_pattern ]]
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          IFS=, read -ra versions <<< "$TARGET_VERSIONS"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          tags=()
+          for version in "${versions[@]}"; do
+            if docker buildx imagetools inspect "$repository:$version" >/dev/null 2>&1; then
+              echo "Version $version already exists"
+              exit 1
+            fi
+            tags+=(--tag "$repository:$version")
+          done
+          docker buildx imagetools create --prefer-index=false "${tags[@]}" "$repository:$SOURCE_VERSION"
+          docker logout ghcr.io
