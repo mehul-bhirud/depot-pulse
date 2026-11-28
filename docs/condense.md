@@ -28,6 +28,8 @@ Apply the prefix to **topics and group IDs**. For a prefix ending in an undersco
 
 Create Git-backed applications in your team workspace, using the same repository. Build the Docker image and publish each as its appropriate category. A workspace Admin or Maintainer can publish and deploy under the v3 role model. The target deployment runtime must use the repository-root Dockerfile and set `COMPONENT` for the chosen role. Keep exactly **one active replica** of each pipeline role. [Custom app lifecycle](https://docs.condense.io/condense/v3.0.0/custom-application/write-code-in-the-browser-ide) · [Building a pipeline](https://docs.condense.io/overview/build-your-first-pipeline)
 
+In the browser draft, use **Add Variables** to declare all keys for the role before publishing. The deploy form lists the variables carried by the published version. If it shows only **Title**, return to the draft, add the missing keys, and publish a new version through **Update Existing**. Enter actual credentials in the deployment form and select secret or masked fields for passwords if offered. In the publish form enter the image repository without a tag and the matching tag in **Version**. Use a distinct image and version pair for each published application.
+
 Set these shared Kafka variables on all three roles.
 
 | Runtime key | Value |
