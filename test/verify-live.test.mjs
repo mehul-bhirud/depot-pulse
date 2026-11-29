@@ -100,17 +100,36 @@ test('verifies the archived bay forecasts and reports the two projections at the
     message => messages.push(message));
   assert.equal(proof.id, board.run.id);
   assert.deepEqual(proof.bayPlans, board.bayPlans);
+  assert.deepEqual(proof.switchEpisode, board.switchEpisodes[0]);
   assert.deepEqual(proof.observedBayCheckpoints, []);
   const report = messages.join('\n');
   assert.match(report, /130.+0 projected misses/);
   assert.match(report, /145.+C11.+25s.+A17.+85s/);
   assert.match(report, /170.+0 projected misses/);
   assert.match(report, /archived forecasts verified/);
+  assert.match(report, /D09 low switch \+72s: raw .* offset \d+; warning .* offset \d+/);
+  assert.match(report, /D09 switch normal \+112s: raw .* offset \d+; warning .* offset \d+/);
   const dispatch = board.inspections.find(row => row.info.assetId === 'A17').scheduleRevision.raw;
   const capacity = board.bayPlans[2].capacity.raw;
   assert.ok(report.includes(`A17 departure input: ${dispatch.topic}/0 offset ${dispatch.offset}.`));
   assert.ok(report.includes(`Second staffed bay input: ${capacity.topic}/0 offset ${capacity.offset}.`));
   assert.match(report, /B04 P0217 at 160 event-seconds/);
+});
+
+test('requires both D09 transitions on the warning topic, with an explicit historical bay mode', async t => {
+  const board = bayForecastBoard('switch-check');
+  const { env } = await endpoint(t, () => [200, board]);
+  const verify = (scenario = 'bay-conflict') => verifyLive([board.run.id], { ...env, VERIFY_SCENARIO: scenario }, () => {});
+  const [episode] = board.switchEpisodes;
+  episode.normalOutput.topic = 'other';
+  await assert.rejects(verify(), /D09 normal switch delivery must cite/);
+  episode.normalOutput = episode.firstOutput;
+  await assert.rejects(verify(), /two transitions in Kafka order/);
+  delete board.switchEpisodes;
+  await assert.rejects(verify(), /one D09 coolant switch episode/);
+  const legacy = await verify('bay-conflict-legacy');
+  assert.equal(legacy.switchEpisode, undefined);
+  assert.equal(legacy.bayPlans.length, 3);
 });
 
 test('records only those bay forecasts that were the latest checkpoint during a live poll', async t => {

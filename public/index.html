@@ -6,6 +6,8 @@
   <meta name="theme-color" content="#152538">
   <title>Depot Pulse · Cooling inspection desk</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/yard.css">
+  <link rel="stylesheet" href="/staffing.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -53,9 +55,14 @@
       </nav>
     </div>
     <p id="feedback" role="status" aria-live="polite" hidden></p>
+    <section id="yard-view" aria-label="Depot yard" hidden></section>
     <section class="warnings panel" aria-labelledby="warnings-title">
       <div class="heading"><h2 id="warnings-title" tabindex="-1">Overtemperature handoffs</h2><span class="counter" id="warning-count">0</span></div>
       <div id="warnings"><p class="empty">Awaiting observations.</p></div>
+    </section>
+    <section id="switch-handoffs" class="warnings panel" aria-labelledby="switch-title" hidden>
+        <div class="heading"><h2 id="switch-title" tabindex="-1">Low coolant switch handoffs</h2><span class="counter" id="switch-count">0</span></div>
+      <div id="switch-episodes"></div>
     </section>
     <section class="panel bay-forecast" id="bay-forecast" aria-labelledby="bay-title" hidden>
       <div class="heading">
@@ -63,6 +70,7 @@
       </div>
       <nav id="bay-checkpoints" class="bay-checkpoints" aria-label="Forecast checkpoints"></nav>
       <div id="bay-content" class="bay-content"></div>
+      <div id="staffing" hidden></div>
     </section>
     <div class="workspace">
       <section class="panel inspection-panel" aria-labelledby="inspection-title">

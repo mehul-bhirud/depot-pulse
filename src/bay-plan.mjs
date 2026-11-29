@@ -1,3 +1,5 @@
+import { allocateWaiting } from '../public/staffing-model.js';
+
 const CHECK_DURATION_MS = 150_000;
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
 const bayIdValid = value => typeof value === 'string' && /^[\w.-]{1,80}$/.test(value);
@@ -12,27 +14,6 @@ export function readBayCapacity({ revision, at, bays }, raw) {
     revision, updatedAt: at, raw,
     bays: bays.map(({ bayId, availableAt }) => ({ bayId, availableAt })).sort((a, b) => byId(a.bayId, b.bayId)),
   };
-}
-
-function allocate(asOf, bays, jobs, dueForOrdering) {
-  const free = bays.map(({ bayId, availableAt }) => ({ bayId, startAt: Math.max(asOf, availableAt) }));
-  const order = [...jobs].sort((a, b) =>
-    (dueForOrdering(a) ?? Number.MAX_SAFE_INTEGER) - (dueForOrdering(b) ?? Number.MAX_SAFE_INTEGER)
-    || byId(a.assetId, b.assetId));
-  const slots = [];
-  const unscheduled = [];
-  for (const job of order) {
-    const bay = free.reduce((best, candidate) => candidate.startAt < (best?.startAt ?? Infinity) ? candidate : best, null);
-    if (job.departureAt === null || !bay || bay.startAt > MAX_TIMESTAMP - CHECK_DURATION_MS) {
-      unscheduled.push(job.assetId);
-      continue;
-    }
-    const { bayId, startAt } = bay;
-    const finishAt = startAt + CHECK_DURATION_MS;
-    slots.push({ assetId: job.assetId, bayId, startAt, finishAt, lateMs: Math.max(0, finishAt - job.departureAt) });
-    bay.startAt = finishAt;
-  }
-  return { slots, unscheduled: unscheduled.sort(byId), lateCount: slots.filter(slot => slot.lateMs > 0).length };
 }
 
 function sameLayout(left, right) {
@@ -63,8 +44,8 @@ export function buildBayPlan({ asOf, capacity, assets, previousPlan }) {
   } else if (jobs.some((job, index) => job.scheduleRaw?.offset !== previousPlan.jobs[index].scheduleRaw?.offset)) {
     trigger = 'departure';
   }
-  const recommended = allocate(asOf, capacity.bays, jobs, job => job.departureAt);
-  const originalOrder = allocate(asOf, capacity.bays, jobs,
+  const recommended = allocateWaiting(asOf, capacity.bays, jobs, CHECK_DURATION_MS);
+  const originalOrder = allocateWaiting(asOf, capacity.bays, jobs, CHECK_DURATION_MS,
     job => job.scheduleRaw ? job.previousDepartureAt : job.departureAt);
   if (trigger === 'clock'
     && sameLayout(recommended, previousPlan.recommended) && sameLayout(originalOrder, previousPlan.originalOrder)) return undefined;

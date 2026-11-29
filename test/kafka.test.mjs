@@ -202,9 +202,29 @@ test('two-partition Kafka topics isolate the live pipeline on partition zero', {
       BOARD_URL: base, APP_TOKEN: token, VERIFY_RAW_TOPIC: env.RAW_TOPIC, VERIFY_SCENARIO: 'bay-conflict',
     }, () => {});
     assert.deepEqual(proof.bayPlans, planner.bayPlans);
-    const receipt = await readKafkaReceipts(kafka, `${prefix}-audit`, planner.bayPlans.flatMap(plan => [
+    const switchEpisode = proof.switchEpisode;
+    const bayPositions = planner.bayPlans.flatMap(plan => [
       plan.raw, plan.output, plan.capacity.raw, ...plan.jobs.map(job => job.scheduleRaw).filter(Boolean),
-    ]));
+    ]);
+    const receipt = await readKafkaReceipts(kafka, `${prefix}-audit`, [
+      ...bayPositions, switchEpisode.firstRaw, switchEpisode.normalRaw, switchEpisode.firstOutput, switchEpisode.normalOutput,
+    ]);
+    for (const [low, raw, output] of [
+      [true, switchEpisode.firstRaw, switchEpisode.firstOutput],
+      [false, switchEpisode.normalRaw, switchEpisode.normalOutput],
+    ]) {
+      const sample = receipt(raw);
+      const transition = receipt(output);
+      assert.equal(sample.runId, planner.run.id);
+      assert.equal(sample.assetId, 'D09');
+      assert.equal(sample.type, 'reading');
+      assert.equal(sample.observed, true);
+      assert.equal(sample.lowLevelSwitch, low);
+      assert.equal(transition.type, 'coolant-switch');
+      assert.equal(transition.payload.low, low);
+      assert.deepEqual(transition.raw, raw);
+      assert.deepEqual(transition.payload.firstRaw, switchEpisode.firstRaw);
+    }
     for (const { id, raw, output, response, ...payload } of planner.bayPlans) {
       assert.equal(receipt(raw).type, 'clock');
       assert.equal(receipt(raw).runId, planner.run.id);

@@ -85,7 +85,7 @@ function settle(asset, bucket, startAt, clockAt, raw, processedAt) {
 function assetState(info, trackFeedRecovery) {
   return {
     info, initialDepartureAt: info.departureAt, open: new Map(), bins: [], previous: null, lastAt: null, lastCodeAt: null,
-    first: null, latest: null, warning: null, issue: null,
+    first: null, latest: null, warning: null, issue: null, switchObservation: null, switchEpisode: null,
     scheduleRevision: null, seenRevisions: new Set(),
     recoveryProbe: trackFeedRecovery && info.sensor === 'analog'
       ? { firstAt: null, firstRaw: null, lastAt: -1, lastSeq: -1, count: 0 } : null,
@@ -122,6 +122,7 @@ function coverage(asset, clockAt) {
       : asset.first ? 'qualified' : asset.bins.length === 4 ? 'evaluated' : 'collecting';
   return { info: asset.info, feed, level, lastAt: asset.lastAt, lastCodeAt: asset.lastCodeAt,
     validBins: asset.bins.length, issue: asset.issue, first: asset.first, latest: asset.latest,
+    ...(asset.switchObservation ? { switchObservation: asset.switchObservation } : {}),
     ...(asset.scheduleRevision ? { scheduleRevision: asset.scheduleRevision } : {}),
     ...(asset.feedRecovery && asset.feedRecovery.confirmedAt <= clockAt ? { feedRecovery: asset.feedRecovery } : {}) };
 }
@@ -271,6 +272,17 @@ export function createTransform({ now = Date.now } = {}) {
       if (bin <= active.settled) {
         emit('inspection', 'notice', event.assetId, { reason: 'Late observation' });
         return derived;
+      }
+      if (asset.info.sensor === 'switch' && event.observed === true && typeof event.lowLevelSwitch === 'boolean'
+        && event.at > (asset.switchObservation?.at ?? -1) && active.clockAt - event.at < FEED_SILENCE_MS) {
+        const low = event.lowLevelSwitch;
+        const wasLow = asset.switchObservation?.low === true;
+        asset.switchObservation = { low, at: event.at, raw };
+        if (low !== wasLow) {
+          if (low) asset.switchEpisode = { firstAt: event.at, firstRaw: raw };
+          emit('warning', 'coolant-switch', event.assetId, { ...asset.switchEpisode, low });
+          if (!low) asset.switchEpisode = null;
+        }
       }
       if (asset.info.sensor !== 'analog' || asset.info.cadenceSeconds !== 2
         || event.observed !== true || !finite(event.rpm, 600, 3500)) return derived;

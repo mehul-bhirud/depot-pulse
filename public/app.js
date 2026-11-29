@@ -1,3 +1,6 @@
+import { renderYard } from './yard.js';
+import { renderStaffing } from './staffing.js';
+
 const el = id => document.getElementById(id);
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -178,13 +181,17 @@ function renderBayForecast(run, plans = []) {
     bayRun = run?.id ?? '';
     selectedBayPlan = '';
   }
-  if (!plans.length) return;
+  if (!plans.length) {
+    renderStaffing(el('staffing'), { run, plan: null, plans, inspections: board.inspections });
+    return;
+  }
   if (pendingBayPlan) {
     selectedBayPlan = plans.some(plan => plan.id === pendingBayPlan) ? pendingBayPlan : '';
     pendingBayPlan = '';
   }
   const latest = plans.at(-1);
   const plan = plans.find(item => item.id === selectedBayPlan) ?? latest;
+  renderStaffing(el('staffing'), { run, plan, plans, inspections: board.inspections });
   const { asOf, capacity, recommended, originalOrder, response } = plan;
   updateText('bay-status', bayPlanSummary(recommended));
   el('bay-status').classList.toggle('bay-at-risk', Boolean(recommended.lateCount || recommended.unscheduled.length));
@@ -282,6 +289,12 @@ function downloadHandoff() {
     `Source clock ${reportTimestamp(run.clockAt)} · ${line(run.state)}`, '',
     'Reported overtemperature',
     ...(warnings.length ? warnings.map(item => `- ${item.assetId} · ${item.code} · first ${reportTimestamp(item.firstAt)} · latest ${reportTimestamp(item.lastAt)} · ${item.acknowledgedBy ? `acknowledged by ${line(item.acknowledgedBy)}` : 'awaiting acknowledgment'} · ${provenance(item.firstRaw)}`) : ['- No code received']),
+    ...((board.switchEpisodes ?? []).length ? ['', 'Low coolant switch handoffs',
+      ...board.switchEpisodes.flatMap(item => [
+        `- ${line(item.assetId)} · low reported ${reportTimestamp(item.firstAt)} · ${item.normalAt == null ? 'awaiting normal reading' : 'normal reported ' + reportTimestamp(item.normalAt)} · ${item.acknowledgedBy ? 'acknowledged by ' + line(item.acknowledgedBy) : 'awaiting acknowledgment'}`,
+        `  Low · raw ${line(provenance(item.firstRaw))} · derived ${line(provenance(item.firstOutput))}`,
+        ...(item.normalAt == null ? [] : [`  Normal · raw ${line(provenance(item.normalRaw))} · derived ${line(provenance(item.normalOutput))}`]),
+      ])] : []),
     '', 'Inspection cases',
     ...(inspectionLines.length ? inspectionLines : ['- No inspection cases']),
     '', 'Roster coverage',
@@ -409,6 +422,8 @@ function render() {
     : run.id.length > 24 ? `${run.id.slice(0, 12)}…${run.id.slice(-8)}` : run.id);
   el('run-meta').title = run?.id ?? '';
   const pendingWarnings = warnings.filter(item => item.acknowledgedAt == null).length;
+  const episodes = board.switchEpisodes ?? [];
+  const pendingSwitches = episodes.filter(item => item.acknowledgedAt == null).length;
   const open = inspections.filter(item => !item.finding);
   const current = roster.filter(item => item.feed === 'current').length;
   const next = nextInspection();
@@ -426,11 +441,16 @@ function render() {
     ? `Departure updated · was ${scheduledTime(next.scheduleRevision.previousDepartureAt)}` : '');
   updateText('inspections-value', open.length);
   updateText('inspections-note', `${open.filter(item => item.owner).length} assigned`);
-  updateText('warnings-value', pendingWarnings);
-  updateText('warnings-note', `${warnings.length - pendingWarnings} acknowledged`);
+  updateText('warnings-value', pendingWarnings + pendingSwitches);
+  updateText('warnings-note', episodes.length
+    ? `${pendingWarnings} overtemperature · ${pendingSwitches} low switch`
+    : `${warnings.length - pendingWarnings} acknowledged`);
   updateText('feeds-value', `${current}/${roster.length}`);
   updateText('feeds-note', `${roster.filter(item => item.feed === 'silent').length} silent · ${roster.filter(item => item.feed === 'stale').length} stale`);
-  el('warnings-card').classList.toggle('urgent', pendingWarnings > 0);
+  el('warnings-card').classList.toggle('urgent', pendingWarnings + pendingSwitches > 0);
+  const warningTarget = pendingSwitches && !pendingWarnings ? 'switch-title' : 'warnings-title';
+  el('warnings-card').dataset.jump = warningTarget;
+  el('warnings-card').hash = warningTarget;
 
   const quality = run?.quality;
   const deliveryRows = run?.progress.length ? table(['Output', 'Source clock · IST', 'Received · IST', 'Topic / partition / offset'],
@@ -451,6 +471,16 @@ function render() {
   if (selectedRun !== (run?.id ?? '') || !inspections.some(row => row.info.assetId === selected)) {
     selectInspection(run?.id ?? '', inspections[0]?.info.assetId ?? '');
   }
+  renderYard(el('yard-view'), board, {
+    selectedAsset: selected, historical: Boolean(run && run.state === 'finished'),
+    onSelect(assetId) {
+      if (!viewChanging && inspections.some(row => row.info.assetId === assetId)) {
+        selectInspection(run.id, assetId);
+        render();
+      }
+    },
+  });
+  renderSwitchHandoffs(episodes, pendingSwitches);
 
   updateHtml('warnings', warnings.length ? warnings.map(row =>
     `<article class="warning"><div><strong>${escapeHtml(row.assetId)}</strong> · <code>${escapeHtml(row.code)}</code>
@@ -496,13 +526,33 @@ function render() {
        <td class="chip ${row.feed !== 'current' ? 'attention' : ''}">${{ silent: 'No vehicle data', stale: 'Stale', current: 'Current' }[row.feed]}
          <small>${row.lastAt == null ? 'Awaiting first reading' : `Last seen ${clock(row.lastAt)} IST`}</small>
          ${row.feedRecovery ? `<small class="feed-recovery">${row.feed === 'current' ? 'Telemetry returned' : 'Earlier recovery'} · ${clock(row.feedRecovery.confirmedAt)} IST</small>` : ''}</td>
-       <td>${escapeHtml(coverageNames[row.level])}${quality?.byAsset?.[row.info.assetId] > 0
+       <td>${escapeHtml(coverageNames[row.level])}${row.switchObservation
+    ? `<small>Last switch reading · ${row.switchObservation.low ? 'Low' : 'Normal'} at ${clock(row.switchObservation.at)} IST</small>` : ''}${quality?.byAsset?.[row.info.assetId] > 0
     ? `<small>${number(quality.byAsset[row.info.assetId])} flagged records</small>` : ''}${row.level === 'collecting'
     ? `<small>${row.validBins}/4 bins${row.issue ? ` · ${escapeHtml(row.issue)}` : ''}</small>` : ''}</td></tr>`))
     : `<p class="empty">${roster.length ? 'No stale or silent feeds at the source clock.' : 'Awaiting the run roster.'}</p>`);
 
   renderCoverageFollowups(roster, run);
   renderDetail(inspections.find(row => row.info.assetId === selected));
+}
+
+function renderSwitchHandoffs(episodes, pending) {
+  el('switch-handoffs').hidden = !episodes.length;
+  updateText('switch-count', pending);
+  const opened = new Set([...el('switch-episodes').querySelectorAll('details[open]')].map(node => node.dataset.episode));
+  const changed = updateHtml('switch-episodes', episodes.map(row => {
+    const id = escapeHtml(row.episodeId);
+    const normal = row.normalAt != null;
+    return `<article class="warning switch-episode"><div><strong>${escapeHtml(row.assetId)}</strong> · Low level reported
+      <small>Switch went low at ${clock(row.firstAt)} IST · ${normal ? 'Normal reported at ' + clock(row.normalAt) + ' IST' : 'Awaiting a normal reading'}</small>
+      <details class="provenance" data-episode="${id}"><summary>Switch records</summary><dl>
+        <dt>Low · raw → derived</dt><dd>${escapeHtml(provenance(row.firstRaw))} → ${escapeHtml(provenance(row.firstOutput))}</dd>
+        ${normal ? `<dt>Normal · raw → derived</dt><dd>${escapeHtml(provenance(row.normalRaw))} → ${escapeHtml(provenance(row.normalOutput))}</dd>` : ''}
+      </dl></details></div>
+      ${row.acknowledgedAt != null ? `<span class="chip">Acknowledged by ${escapeHtml(row.acknowledgedBy)}</span>`
+        : `<button type="button" data-action="acknowledge-switch" data-asset="${escapeHtml(row.assetId)}" data-episode="${id}" data-focus-key="switch-${id}">Acknowledge switch</button>`}</article>`;
+  }).join(''));
+  if (changed) for (const node of el('switch-episodes').querySelectorAll('details')) node.open = opened.has(node.dataset.episode);
 }
 
 function renderCoverageFollowups(roster, run) {
@@ -682,6 +732,7 @@ async function act(action, assetId, result) {
   try {
     const payload = { runId: board.run.id, assetId, action, actor };
     if (action === 'finding') payload.finding = result;
+    if (action === 'acknowledge-switch') payload.episodeId = result;
     if (action === 'finish-coverage') payload.outcome = result;
     if (action === 'record-bay-response') {
       delete payload.assetId;
@@ -694,6 +745,7 @@ async function act(action, assetId, result) {
     if (!response.ok) throw new Error((await response.json()).error);
     feedback({ claim: `Inspection claimed for ${assetId}.`,
       acknowledge: `Warning acknowledged for ${assetId}.`, finding: `Finding recorded for ${assetId}.`,
+      'acknowledge-switch': `Low coolant switch handoff acknowledged for ${assetId}.`,
       'claim-coverage': `Coverage follow-up claimed for ${assetId}.`,
       'finish-coverage': `Coverage follow-up closed for ${assetId}.`,
       'record-bay-response': 'Response recorded against this forecast.' }[action]);
@@ -764,7 +816,7 @@ document.addEventListener('click', event => {
     activeBin = activeBin === startAt ? null : startAt;
     renderBinSelection();
   }
-  if (button.dataset.action) act(button.dataset.action, button.dataset.asset);
+  if (button.dataset.action) act(button.dataset.action, button.dataset.asset, button.dataset.episode);
 });
 el('bay-content').addEventListener('focusin', event => {
   const form = event.target.closest('[data-bay-response]');

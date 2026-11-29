@@ -28,6 +28,15 @@ function sameRecordLocation(first, second) {
   return first.topic === second.topic && first.partition === second.partition && first.offset === second.offset;
 }
 
+function validSwitchEvent({ at, startAt, raw, output, payload }) {
+  const { firstAt, firstRaw, low } = payload;
+  if (typeof low !== 'boolean' || !validTime(firstAt) || firstAt < startAt || at - startAt > MAX_RUN_MS
+    || !validRecord(firstRaw) || firstRaw.topic !== raw.topic || firstRaw.partition !== raw.partition
+    || (output && (output.partition !== 0 || output.topic === raw.topic))) return false;
+  return low ? firstAt === at && sameRecordLocation(raw, firstRaw)
+    : firstAt < at && BigInt(firstRaw.offset) < BigInt(raw.offset);
+}
+
 function validScheduleRevision(event) {
   const { startAt, type, payload, raw, at } = event;
   const revision = payload.scheduleRevision;
@@ -140,7 +149,7 @@ export class HttpError extends Error {
 
 function validateEvent(event) {
   const typeLane = { roster: 'inspection', coverage: 'inspection', inspection: 'inspection',
-    notice: 'inspection', warning: 'warning', progress: event?.lane };
+    notice: 'inspection', warning: 'warning', 'coolant-switch': 'warning', progress: event?.lane };
   if (!event || !validId(event.runId) || !lanes.includes(event.lane)
     || !Object.hasOwn(typeLane, event.type) || typeLane[event.type] !== event.lane
     || (event.type === 'progress' ? event.assetId != null : !validId(event.assetId))
@@ -161,6 +170,15 @@ function validateEvent(event) {
   if (type === 'warning' && (payload.code !== 'P0217' || !validTime(payload.firstAt)
     || !validTime(payload.lastAt) || payload.lastAt < payload.firstAt)) {
     throw new HttpError(400, 'Invalid warning');
+  }
+  if (type === 'coolant-switch' && !validSwitchEvent(event)) throw new HttpError(400, 'Invalid coolant switch event');
+  if (Object.hasOwn(payload, 'switchObservation')) {
+    const sample = payload.switchObservation;
+    if (!['roster', 'coverage', 'inspection'].includes(type) || payload.info?.sensor !== 'switch'
+      || typeof sample?.low !== 'boolean' || !validTime(sample.at) || sample.at < event.startAt
+      || sample.at - event.startAt > MAX_RUN_MS || !validTime(payload.lastAt) || sample.at > payload.lastAt
+      || !validRecord(sample.raw) || sample.raw.topic !== event.raw.topic || sample.raw.partition !== event.raw.partition
+      || BigInt(sample.raw.offset) > BigInt(event.raw.offset)) throw new HttpError(400, 'Invalid coolant switch sample');
   }
   if (type === 'notice' && payload.reason != null
     && (typeof payload.reason !== 'string' || !payload.reason.trim() || payload.reason.length > 160)) {
@@ -229,7 +247,15 @@ function dataQuality(store, runId) {
 function project(store, now, runId) {
   const runs = store.prepare('SELECT id, start_at FROM runs ORDER BY start_at DESC, id DESC').all();
   const run = runId === undefined ? runs[0] : runs.find(item => item.id === runId);
-  if (!run) return { run: null, runs, inspections: [], warnings: [], roster: [], bayPlans: [] };
+  if (!run) return { run: null, runs, inspections: [], warnings: [], switchEpisodes: [], roster: [], bayPlans: [] };
+  const switchEpisodes = store.prepare(`SELECT asset AS assetId, episode AS episodeId,
+      first_at AS firstAt, first_raw AS firstRaw, first_output AS firstOutput, first_received AS firstReceivedAt,
+      normal_at AS normalAt, normal_raw AS normalRaw, normal_output AS normalOutput, normal_received AS normalReceivedAt,
+      ack_by AS acknowledgedBy, ack_at AS acknowledgedAt FROM switch_episodes
+    WHERE run = ? ORDER BY ack_at IS NOT NULL, first_at DESC, asset, episode`).all(run.id).map(row => ({
+    ...row, firstRaw: JSON.parse(row.firstRaw), firstOutput: JSON.parse(row.firstOutput),
+    normalRaw: JSON.parse(row.normalRaw), normalOutput: JSON.parse(row.normalOutput),
+  }));
   const bayPlans = store.prepare(`
     SELECT CAST(plan.raw_offset AS TEXT) AS offset, plan.sub_index, plan.body, plan.raw, plan.output,
       response.actor, response.decision, response.reason, response.recorded_at
@@ -312,7 +338,7 @@ function project(store, now, runId) {
   return {
     run: { id: run.id, startAt: run.start_at, clockAt, state, progress,
       depot: progress[0]?.depot ?? 'Fleet depot', quality: dataQuality(store, run.id) },
-    runs, inspections, warnings, roster, bayPlans,
+    runs, inspections, warnings, switchEpisodes, roster, bayPlans,
   };
 }
 
@@ -331,6 +357,11 @@ export function createStore(databasePath, now = Date.now) {
     CREATE TABLE IF NOT EXISTS notices (
       run TEXT, asset TEXT, raw_offset INTEGER, sub_index INTEGER, reason TEXT,
       PRIMARY KEY (run, asset, raw_offset, sub_index)
+    );
+    CREATE TABLE IF NOT EXISTS switch_episodes (
+      run TEXT NOT NULL, asset TEXT NOT NULL, episode TEXT NOT NULL, first_at INTEGER NOT NULL, first_raw TEXT NOT NULL,
+      first_output TEXT, first_received INTEGER, normal_at INTEGER, normal_raw TEXT, normal_output TEXT,
+      normal_received INTEGER, ack_by TEXT, ack_at INTEGER, PRIMARY KEY (run, asset, episode)
     );
     CREATE TABLE IF NOT EXISTS evidence_deliveries (
       run TEXT, asset TEXT, lane TEXT, raw_offset INTEGER, received INTEGER NOT NULL, output TEXT,
@@ -383,6 +414,15 @@ export function createStore(databasePath, now = Date.now) {
   const putBayResponse = db.prepare(`INSERT INTO bay_plan_responses
     (run, raw_offset, sub_index, actor, decision, reason, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   const getRun = db.prepare('SELECT start_at FROM runs WHERE id = ?');
+  const putSwitchEpisode = db.prepare(`INSERT OR IGNORE INTO switch_episodes
+    (run, asset, episode, first_at, first_raw) VALUES (?, ?, ?, ?, ?)`);
+  const getSwitchEpisode = db.prepare(`SELECT first_at, first_raw, normal_at, normal_raw, ack_at, ack_by FROM switch_episodes
+    WHERE run=? AND asset=? AND episode=?`);
+  const putSwitchLow = db.prepare(`UPDATE switch_episodes SET first_output=?, first_received=?
+    WHERE run=? AND asset=? AND episode=? AND first_received IS NULL`);
+  const putSwitchNormal = db.prepare(`UPDATE switch_episodes SET normal_at=?, normal_raw=?, normal_output=?, normal_received=?
+    WHERE run=? AND asset=? AND episode=? AND normal_received IS NULL`);
+  const ackSwitch = db.prepare('UPDATE switch_episodes SET ack_by=?, ack_at=? WHERE run=? AND asset=? AND episode=? AND ack_at IS NULL');
   const getAction = db.prepare('SELECT * FROM actions WHERE run = ? AND asset = ?');
   const getProjection = db.prepare('SELECT kind, body FROM projection WHERE run = ? AND asset = ? AND lane = ?');
   const getInspectionClock = db.prepare(`SELECT json_extract(body, '$.payload.clockAt') AS clockAt
@@ -446,6 +486,25 @@ export function createStore(databasePath, now = Date.now) {
         }
         const revision = event.payload.scheduleRevision;
         const output = event.output ? JSON.stringify(event.output) : null;
+        if (event.type === 'coolant-switch') {
+          const lane = getProjection.get(event.runId, '', 'warning');
+          if (lane) {
+            const progress = JSON.parse(lane.body);
+            if (progress.raw.topic !== event.raw.topic || (progress.payload.status === 'finished'
+              && (event.at > progress.payload.clockAt || offset >= BigInt(progress.raw.offset)))) return false;
+          }
+          const { firstAt, firstRaw, low } = event.payload;
+          const key = [event.runId, event.assetId, firstRaw.offset];
+          putSwitchEpisode.run(...key, firstAt, JSON.stringify(firstRaw));
+          const row = getSwitchEpisode.get(...key);
+          if (row.first_at !== firstAt || !sameRecordLocation(JSON.parse(row.first_raw), firstRaw)
+            || (!low && row.normal_at !== null && (row.normal_at !== event.at
+              || !sameRecordLocation(JSON.parse(row.normal_raw), event.raw)))) {
+            throw new HttpError(409, 'Switch episode evidence conflicts');
+          }
+          return low ? putSwitchLow.run(output, receivedAt, ...key).changes > 0
+            : putSwitchNormal.run(event.at, JSON.stringify(event.raw), output, receivedAt, ...key).changes > 0;
+        }
         if (revision && sameRecordLocation(revision.raw, event.raw)) {
           putRevisionReceipt.run(event.runId, event.assetId, event.raw.topic, event.raw.partition, offset,
             revision.revision, JSON.stringify({ ...revision, raw: event.raw }), receivedAt, output);
@@ -479,10 +538,22 @@ export function createStore(databasePath, now = Date.now) {
       const actor = typeof input?.actor === 'string' ? input.actor.trim() : '';
       if (action === 'record-bay-response') return recordBayResponse(input, actor);
       if (!validId(runId) || !validId(assetId) || !actor || actor.length > 60
-        || !['claim', 'finding', 'acknowledge', 'claim-coverage', 'finish-coverage'].includes(action)
+        || !['claim', 'finding', 'acknowledge', 'acknowledge-switch', 'claim-coverage', 'finish-coverage'].includes(action)
         || (action === 'finding' && !findings.includes(finding))
         || (action === 'finish-coverage' && !coverageOutcomes.includes(outcome))) throw new HttpError(400, 'Invalid action');
       return transaction(() => {
+        if (action === 'acknowledge-switch') {
+          if (typeof input.episodeId !== 'string' || !/^(0|[1-9]\d{0,18})$/.test(input.episodeId)
+            || BigInt(input.episodeId) > MAX_KAFKA_OFFSET) throw new HttpError(400, 'Invalid switch episode ID');
+          const key = [runId, assetId, input.episodeId];
+          const row = getSwitchEpisode.get(...key);
+          if (!row) throw new HttpError(404, 'Switch episode unavailable');
+          if (row.ack_by !== null && row.ack_by !== actor) throw new HttpError(409, 'Switch handoff already acknowledged');
+          if (row.ack_at !== null) return { acknowledgedBy: row.ack_by, acknowledgedAt: row.ack_at };
+          const acknowledgedAt = now();
+          ackSwitch.run(actor, acknowledgedAt, ...key);
+          return { acknowledgedBy: actor, acknowledgedAt };
+        }
         const lane = action === 'acknowledge' ? 'warning' : 'inspection';
         const projection = getProjection.get(runId, assetId, lane);
         if (action === 'claim-coverage' || action === 'finish-coverage') {

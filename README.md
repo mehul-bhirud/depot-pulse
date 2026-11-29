@@ -11,6 +11,22 @@ A simulated depot dispatch workflow. A Condense transform turns incoming truck t
 
 Original readings → raw Kafka topic → Condense transform → inspection and warning Kafka topics → Condense sink → SQLite board.
 
+### Follow one shift on the board
+
+The yard view follows the scenario’s source clock. Select a truck to see its feed and inspection evidence. Bay assignments come from the latest forecast. The drawing represents the depot workflow. Vehicle coordinates are unavailable in this feed.
+
+In a `bay-conflict` run, D09 reports low coolant at +1:12 and a normal switch reading at +1:52. The board keeps the episode available for acknowledgment and exports both Kafka receipts. At +2:25 dispatch brings A17’s departure forward. Open **Departure revised**, set the second bay to open at +4:00, and compare both jobs waiting with C11 already started at +2:10. The latest workable opening moves from +4:30 to +3:30. In the second case A17 would finish 30 seconds late. The controls explore staffing assumptions locally. The recorded capacity update arrives at +2:50.
+
+### Reproduce the comparisons
+
+| Command | What it measures |
+| --- | --- |
+| `npm run study:staffing` | Exhaustive two-job reference schedules across 285 combinations of check duration and bay availability. In 113 cases, assuming both trucks were waiting gave an optimistic answer for the C11-underway scenario. |
+| `npm run study:signal` | Three detection rules on 900 seeded truck-runs, with counts for alerts, eligible streams and abstentions. Also exercises a matched low-switch and normal-switch pair. |
+| `npm run study:shadow` | A logistic model and two baselines on held-out synthetic signals. With 400 generated positive runs and 1,000 controls, the nominal logistic result was 337 detections and 21 false alerts. The deployed rule recorded 332 and 9. Under coarser quantization and correlated noise, the respective results were 234/20 and 228/24. |
+
+The learned model is an offline comparison. Its target is a sustained indicated-level decline. Training and test signals share a simulator, and physical fault labels would require independent maintenance records.
+
 ## Run a local preview
 
 Use Node.js 24 or later. Run these commands in this folder.

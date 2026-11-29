@@ -15,6 +15,7 @@ const usage = [
   'Set BOARD_URL to the hosted board origin and APP_TOKEN to the board password.',
   'Optional: BOARD_USERNAME, VERIFY_TIMEOUT_SECONDS (300), VERIFY_POLL_MS (2000), VERIFY_RAW_TOPIC.',
   'Set VERIFY_SCENARIO=reschedule for departure revisions or bay-conflict for inspection bay forecasts. The default is handover.',
+  'bay-conflict also verifies the D09 switch handoff. Use bay-conflict-legacy for archived runs made before switch handoffs.',
   'Without a run ID, start the input deployment after this verifier asks for a fresh run.',
 ].join('\n');
 
@@ -50,10 +51,12 @@ function settings(args, env) {
   requireCheck(!env.VERIFY_RAW_TOPIC || topicPattern.test(env.VERIFY_RAW_TOPIC),
     'VERIFY_RAW_TOPIC must be a valid Kafka topic name');
   const scenario = env.VERIFY_SCENARIO ?? 'handover';
-  requireCheck(['handover', 'reschedule', 'bay-conflict'].includes(scenario),
-    'VERIFY_SCENARIO must be handover, reschedule or bay-conflict');
+  requireCheck(['handover', 'reschedule', 'bay-conflict', 'bay-conflict-legacy'].includes(scenario),
+    'VERIFY_SCENARIO must be handover, reschedule, bay-conflict or bay-conflict-legacy');
   return {
-    origin, runId: args[0], rawTopic: env.VERIFY_RAW_TOPIC, scenario,
+    origin, runId: args[0], rawTopic: env.VERIFY_RAW_TOPIC,
+    scenario: scenario === 'bay-conflict-legacy' ? 'bay-conflict' : scenario,
+    verifySwitch: scenario === 'bay-conflict',
     timeoutMs: integer(env.VERIFY_TIMEOUT_SECONDS, 300, 1, 1800, 'VERIFY_TIMEOUT_SECONDS') * 1000,
     pollMs: integer(env.VERIFY_POLL_MS, 2000, 50, 30000, 'VERIFY_POLL_MS'),
     auth: 'Basic ' + Buffer.from(`${username}:${env.APP_TOKEN}`).toString('base64'),
@@ -217,7 +220,7 @@ function observeBayPlan(board, observation) {
   }
 }
 
-function verifyFinishedBoard(board, { scenario, rawTopic }) {
+function verifyFinishedBoard(board, { scenario, rawTopic, verifySwitch }) {
   const { run, roster, inspections, warnings } = board;
   requireCheck(runId(run?.id) && run.state === 'finished'
     && Number.isSafeInteger(run.startAt) && Number.isSafeInteger(run.clockAt), 'Expected a finished Kafka-backed run');
@@ -297,6 +300,27 @@ function verifyFinishedBoard(board, { scenario, rawTopic }) {
   const delivered = kafkaPosition(warning.firstOutput, warningTopic, 'B04 first warning delivery receipt');
   requireCheck(delivered < finishedPositions.get('warning'), 'B04 delivery must precede the finished warning clock');
 
+  let switchEpisode;
+  if (verifySwitch) {
+    requireCheck(board.switchEpisodes?.length === 1 && board.switchEpisodes[0]?.assetId === 'D09',
+      'Expected one D09 coolant switch episode');
+    switchEpisode = board.switchEpisodes[0];
+    const { firstAt, normalAt, firstRaw, normalRaw, firstOutput, normalOutput } = switchEpisode;
+    requireCheck(firstAt === run.startAt + 72_000 && normalAt === run.startAt + 112_000
+      && [switchEpisode.firstReceivedAt, switchEpisode.normalReceivedAt].every(value => Number.isSafeInteger(value) && value >= 0),
+    'Expected D09 low at +72s and normal at +112s with both delivery receipt times');
+    const lowRaw = kafkaPosition(firstRaw, topic, 'D09 low switch source');
+    const clearRaw = kafkaPosition(normalRaw, topic, 'D09 normal switch source');
+    const lowOutput = kafkaPosition(firstOutput, warningTopic, 'D09 low switch delivery');
+    const clearOutput = kafkaPosition(normalOutput, warningTopic, 'D09 normal switch delivery');
+    requireCheck(switchEpisode.episodeId === firstRaw.offset && lowRaw < clearRaw && clearRaw < closingOffset
+      && lowOutput < clearOutput && clearOutput < delivered, 'D09 switch receipts must preserve the two transitions in Kafka order');
+    const sample = byTruck.get('D09').switchObservation;
+    requireCheck(sample?.low === false && sample.at >= normalAt && sample.at <= run.clockAt
+      && kafkaPosition(sample.raw, topic, 'D09 final switch sample') >= clearRaw,
+    'Expected a subsequent D09 normal switch sample in the roster');
+  }
+
   let revisionProof;
   if (scenario !== 'handover') {
     const [a17, c11] = departureOrder;
@@ -323,7 +347,7 @@ function verifyFinishedBoard(board, { scenario, rawTopic }) {
   return {
     id: run.id, closing, warningRaw: warning.firstRaw, inspectionTopic, warningTopic,
     elapsed: (run.clockAt - run.startAt) / 1000,
-    ...revisionProof,
+    ...revisionProof, ...(switchEpisode && { switchEpisode }),
   };
 }
 
@@ -410,6 +434,11 @@ export async function verifyLive(args = process.argv.slice(2), env = process.env
               return witnessed;
             }).map(plan => (plan.asOf - run.startAt) / 1000);
             log(`Verified Kafka-backed run ${result.id}. C11 and A17 qualified at 130 event-seconds.`);
+            if (result.switchEpisode) {
+              const { firstRaw, firstOutput, normalRaw, normalOutput } = result.switchEpisode;
+              log(`D09 low switch +72s: raw ${firstRaw.topic}/0 offset ${firstRaw.offset}; warning ${firstOutput.topic}/0 offset ${firstOutput.offset}.`);
+              log(`D09 switch normal +112s: raw ${normalRaw.topic}/0 offset ${normalRaw.offset}; warning ${normalOutput.topic}/0 offset ${normalOutput.offset}.`);
+            }
             log('+130s with one staffed bay: 0 projected misses.');
             log('+145s after the departure moved: A17 first puts C11 25s late; C11 first puts A17 85s late.');
             log('+170s after the second staffed bay became available: 0 projected misses.');

@@ -11,6 +11,9 @@
     "transform": "node src/pipeline.mjs transform",
     "sink": "node src/pipeline.mjs sink",
     "evaluate": "node src/evaluate.mjs",
+    "study:staffing": "node scripts/bay-deadline-study.mjs",
+    "study:signal": "node scripts/cooling-signal-study.mjs",
+    "study:shadow": "node scripts/cooling-shadow-study.mjs",
     "verify:live": "node scripts/verify-live.mjs",
     "test": "node --test test/*.test.mjs"
   },

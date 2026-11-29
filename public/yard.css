@@ -1,0 +1,284 @@
+.yard-map {
+  --yard-ground: #173d42;
+  --yard-line: #72928c;
+  --yard-mint: #b9ead8;
+  --yard-paper: #fbf7e8;
+  min-width: 0;
+  margin-block: 0 var(--gap, 20px);
+  color: var(--ink, #192b37);
+  background: var(--yard-paper);
+  border: 1px solid #53736f;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.yard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 9px 18px;
+  padding: 13px var(--panel-pad, 20px);
+  color: #f7f7e9;
+  background: #102e33;
+  border-bottom: 1px solid #58827c;
+}
+.yard-head h2 { margin: 0; color: inherit; font-size: clamp(1.17rem, 1.5vw, 1.52rem); }
+.yard-head p { margin: 3px 0 0; color: #bad3c9; font-size: .77rem; }
+.yard-clock { display: flex; align-items: center; gap: 7px; font-size: .72rem; color: #dce7dc; }
+.yard-clock i { width: 8px; height: 8px; border: 1px solid #a2b7aa; border-radius: 50%; }
+.yard-map[data-yard-live="true"] .yard-clock i { background: #90e1bc; border-color: #90e1bc; }
+.yard-clock time { padding-left: 6px; border-left: 1px solid #68827b; font-family: var(--mono, monospace); }
+.yard-layout { display: grid; grid-template-columns: minmax(0, 2.6fr) minmax(235px, 1fr); }
+.yard-drawing {
+  position: relative;
+  min-width: 0;
+  padding: clamp(17px, 2vw, 31px);
+  color: #f0f5df;
+  background-color: var(--yard-ground);
+  background-image: linear-gradient(135deg, #2b555660 0, transparent 70%),
+    radial-gradient(#48706c .75px, transparent .85px);
+  background-position: 0 0, 5px 5px;
+  background-size: 100% 100%, 13px 13px;
+}
+.yard-drawing h3, .yard-file-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px 11px;
+  margin: 0 0 8px;
+  font: 650 .72rem / 1.3 var(--mono, monospace);
+  letter-spacing: .075em;
+  text-transform: uppercase;
+}
+.yard-radio {
+  position: relative;
+  padding: 10px 13px 0;
+  border: 1px solid #7da49a;
+  border-bottom: 0;
+  background: #1b4144;
+}
+.yard-markers, .yard-allocations { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.yard-map .yard-truck {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  max-width: 100%;
+  min-height: 31px;
+  padding: 4px 7px;
+  color: #f2f5e8;
+  background: #21484a;
+  border: 1px solid #698883;
+  border-radius: 2px;
+  font-weight: 500;
+  text-align: left;
+}
+.yard-map .yard-truck b { overflow-wrap: anywhere; font: 700 .86rem / 1 var(--mono, monospace); }
+.yard-truck span { color: #c2d5ca; font-size: .68rem; line-height: 1.18; }
+.yard-map .yard-truck:hover { background: #2f595a; border-color: var(--yard-mint); }
+.yard-map .yard-truck[aria-pressed="true"] {
+  color: #16372e;
+  border-color: var(--yard-mint);
+  background: var(--yard-mint);
+}
+.yard-truck[aria-pressed="true"] span { color: #294c40; }
+.yard-map .yard-truck:focus-visible { outline: 2px solid #fff1a6; outline-offset: 2px; }
+.yard-led { width: 8px; height: 8px; border: 1.5px solid currentColor; border-radius: 50%; }
+.yard-led.current { color: #8ce4bd; background: currentColor; }
+.yard-led.stale { color: #ffd885; border-radius: 1px; transform: rotate(45deg); }
+.yard-led.silent, .yard-led.unknown { color: #a9bcb7; }
+.yard-truck[aria-pressed="true"] .yard-led { color: #1f5948; }
+.yard-radio .yard-markers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 95px), 1fr));
+  align-items: stretch;
+  gap: 6px 0;
+}
+.yard-radio .yard-empty { grid-column: 1 / -1; padding-bottom: 12px; }
+.yard-stall {
+  min-width: 0;
+  display: grid;
+  align-self: stretch;
+  padding: 7px 6px 10px;
+  border: 2px solid #b0c5aa;
+  border-bottom: 0;
+  background: #193a3d;
+}
+.yard-stall + .yard-stall { border-left-width: 1px; }
+.yard-radio .yard-truck {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  justify-items: center;
+  gap: 4px;
+  min-height: 60px;
+  padding: 7px 5px;
+  text-align: center;
+}
+.yard-radio .yard-truck span { overflow-wrap: anywhere; }
+.yard-radio .yard-truck b { font-size: .94rem; }
+.yard-rig {
+  position: relative;
+  align-self: center;
+  display: block;
+  width: 34px;
+  height: 19px;
+  color: #a3c8ba;
+  background:
+    linear-gradient(currentColor, currentColor) 3px 0 / 5px 3px no-repeat,
+    linear-gradient(currentColor, currentColor) 3px 100% / 5px 3px no-repeat,
+    linear-gradient(currentColor, currentColor) 27px 0 / 4px 3px no-repeat,
+    linear-gradient(currentColor, currentColor) 27px 100% / 4px 3px no-repeat;
+}
+.yard-rig::before, .yard-rig::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border: 1px solid currentColor;
+}
+.yard-rig::before { left: 0; width: 21px; border-radius: 1px; }
+.yard-rig::after { right: 0; width: 9px; border-radius: 1px 4px 4px 1px; background: linear-gradient(90deg, transparent 48%, currentColor 48% 60%, transparent 60%) center / 100% 65% no-repeat; }
+.yard-rig .yard-led { position: absolute; left: 8px; top: 6px; z-index: 1; width: 7px; height: 7px; }
+.yard-truck[aria-pressed="true"] .yard-rig { color: #3a6b59; }
+.yard-drive {
+  position: relative;
+  height: 31px;
+  display: grid;
+  align-items: center;
+  margin-bottom: 9px;
+  border-block: 1px solid #76938a;
+  background: #143235;
+}
+.yard-drive i {
+  margin-inline: 12px;
+  height: 2px;
+  background: repeating-linear-gradient(90deg, #d7c17d 0 20px, transparent 20px 35px);
+}
+.yard-branches { position: relative; display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 18px; }
+.yard-workstation {
+  position: relative;
+  padding: 9px 12px 10px;
+  border: 1px solid var(--yard-line);
+  border-top: 3px double #a2c7ba;
+  background: #21464a;
+}
+.yard-workstation::before {
+  content: "";
+  position: absolute;
+  width: 28px;
+  height: 6px;
+  top: -9px;
+  left: 43.5%;
+  background: repeating-linear-gradient(90deg, #8ba79b 0 3px, transparent 3px 6px);
+}
+.yard-handoff::before { left: 42%; }
+.yard-handoff { border-top-color: #f1c988; }
+.yard-map .yard-warn { background: #503d2c; border-color: #ab8861; }
+.yard-map .yard-warn span { color: #ffda99; }
+.yard-map .yard-warn:hover { background: #614a34; }
+.yard-map .yard-warn[aria-pressed="true"] { background: #ffdb95; color: #352a22; border-color: #ffdb95; }
+.yard-map .yard-warn[aria-pressed="true"] span { color: #563f28; }
+.yard-apron {
+  position: relative;
+  display: grid;
+  align-items: start;
+  gap: 7px;
+  margin-top: 14px;
+  padding: 9px 11px 9px 17px;
+  border: 1px dashed var(--yard-line);
+  background: #193e42;
+}
+.yard-apron::before {
+  content: "";
+  align-self: stretch;
+  position: absolute;
+  left: 4px;
+  width: 5px;
+  top: 4px;
+  bottom: 4px;
+  background: repeating-linear-gradient(-42deg, #8da59a 0 2px, transparent 2px 5px);
+}
+.yard-apron::after {
+  position: absolute;
+  content: "";
+  top: -15px;
+  left: 24%;
+  height: 14px;
+  border-left: 2px dashed var(--yard-line);
+}
+.yard-apron h3 { margin: 0; }
+.yard-apron h3 small { color: #c1d3c9; font: 400 .65rem var(--mono, monospace); letter-spacing: 0; text-transform: none; }
+.yard-allocations { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; gap: 7px; }
+.yard-allocations .yard-empty { grid-column: 1 / -1; }
+.yard-bay {
+  min-width: 0;
+  min-height: 60px;
+  padding: 6px 8px 9px;
+  border: 1px solid #88afa1;
+  border-bottom: 3px double #88afa1;
+  background: #244a49;
+}
+.yard-bay-status { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 8px; margin-bottom: 5px; }
+.yard-bay-status strong { overflow-wrap: anywhere; font: 600 .73rem var(--mono, monospace); }
+.yard-bay-status span { color: #a9e6c3; font-size: .69rem; }
+.yard-bay-slots { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.yard-bay-slots > span, .yard-empty { margin: 0; color: #c5d6cd; font-size: .75rem; }
+.yard-bay-unstaffed {
+  border: 1px dashed #929d8b;
+  background: repeating-linear-gradient(-45deg, #1d4043 0 5px, #294c4c 5px 7px);
+}
+.yard-bay-unstaffed .yard-bay-status span { color: #e1c78d; }
+.yard-ticket {
+  position: relative;
+  align-self: stretch;
+  min-width: 0;
+  padding: clamp(14px, 1.65vw, 24px);
+  background: var(--yard-paper);
+  border-left: 1px solid #9fab9f;
+}
+.yard-ticket::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 4px;
+  background: repeating-linear-gradient(90deg, #526a61 0 1px, transparent 1px 10px);
+}
+.yard-file-title { color: #52655b; font-size: .68rem; margin-bottom: 6px; }
+.yard-ticket-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 11px; }
+.yard-ticket-title strong { color: #193a39; font: 720 clamp(1.8rem, 2.65vw, 2.8rem) / 1.1 var(--display, sans-serif); letter-spacing: -.055em; overflow-wrap: anywhere; }
+.yard-ticket-title span { font-size: .77rem; font-weight: 650; }
+.yard-ticket dl { margin: 10px 0 12px; }
+.yard-ticket dl > div { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 4px 0; border-top: 1px solid #d3d5c6; }
+.yard-ticket dt { color: #485c53; font-size: .77rem; }
+.yard-ticket dd { margin: 0; text-align: right; font-size: .77rem; font-weight: 650; overflow-wrap: anywhere; }
+.yard-ticket nav { display: flex; flex-wrap: wrap; gap: 7px 17px; }
+.yard-ticket nav a { color: #115c53; font-size: .79rem; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
+.yard-ticket nav b { text-decoration: none; }
+@media (max-width: 800px) {
+  .yard-layout { grid-template-columns: 1fr; }
+  .yard-ticket { padding: 14px 18px; border-left: 0; border-top: 1px solid #8aa396; }
+  .yard-ticket dl { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+  .yard-ticket dl > div { justify-content: flex-start; gap: 6px; }
+}
+@media (max-width: 490px) {
+  .yard-head { align-items: flex-start; }
+  .yard-drawing { padding: 14px 12px; }
+  .yard-radio { padding-inline: 7px; }
+  .yard-radio .yard-markers { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .yard-stall { padding: 4px 4px 6px; }
+  .yard-radio .yard-truck { padding: 4px; gap: 3px; }
+  .yard-radio .yard-rig { transform: scale(.86); }
+  .yard-branches { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .yard-workstation { padding: 7px; }
+  .yard-workstation::before { left: calc(50% - 14px); }
+  .yard-apron { margin-top: 9px; }
+  .yard-apron::after { height: 9px; top: -10px; }
+  .yard-ticket dd { text-align: left; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .yard-map .yard-truck { transition: border-color .16s, background .16s, color .16s; }
+}

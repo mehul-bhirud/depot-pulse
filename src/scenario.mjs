@@ -42,7 +42,8 @@ export function scenario({
         const codeAsset = coverageCheck ? 'D09' : 'B04';
         push('reading', second, {
           assetId, rpm: 1250, observed: true,
-          ...(analog ? { levelPct: Number(steppedLevel.toFixed(2)) } : { lowLevelSwitch: false }),
+          ...(analog ? { levelPct: Number(steppedLevel.toFixed(2)) }
+            : { lowLevelSwitch: bayConflict && second >= 72 && second < 112 }),
           ...(!omitTemperature && !(coverageCheck && assetId === 'C11')
             ? { tempC: Number(temperature[assetId].toFixed(2)) } : {}),
           codes: assetId === codeAsset && second >= 160 ? ['P0217'] : [],

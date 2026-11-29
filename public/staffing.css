@@ -1,0 +1,33 @@
+.staffing-panel {
+  margin: 0 var(--panel-pad) var(--panel-pad);
+  color: var(--ink);
+  border: 1px solid #b5c2b9;
+  border-top: 3px solid var(--teal);
+  background: #f0f3e9;
+}
+.staffing-head, .staffing-controls, .staffing-outcome { padding: 10px clamp(10px, 1.3vw, 18px); }
+.staffing-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 16px; flex-wrap: wrap; }
+.staffing-head h3 { margin: 0; font: 700 1.05rem var(--display); }
+.staffing-head span, .staffing-controls small { font: 500 .72rem/1.45 var(--mono); color: var(--muted); }
+.staffing-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 14px; }
+.staffing-controls > div { min-width: 0; }
+.staffing-controls label { display: grid; gap: 4px; align-items: start; }
+.staffing-controls select, .staffing-controls input { width: 100%; min-height: 38px; }
+.staffing-controls [data-start-wrap] { margin-top: 8px; }
+.staffing-controls input[aria-invalid="true"] { border-color: var(--warm); }
+.staffing-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.staffing-presets button { min-height: 34px; padding: 3px 9px; }
+.staffing-outcome { display: grid; gap: 2px; border-block: 1px solid #c2ccbd; background: #e2ece2; }
+.staffing-outcome [data-caption] { font-size: .87rem; font-weight: 700; }
+.staffing-outcome [data-deadline]:not(:empty) { color: #114d46; font: 650 clamp(1rem, 1.45vw, 1.35rem) var(--mono); }
+.staffing-outcome [data-detail] { font-size: .8rem; }
+.staffing-panel[data-staffing-outcome="cannot-recover"] .staffing-outcome,
+.staffing-panel[data-staffing-outcome="invalid"] .staffing-outcome { background: var(--warning-paper); }
+.staffing-results { border-collapse: collapse; width: 100%; table-layout: fixed; background: var(--paper); font-size: .8rem; }
+.staffing-results th, .staffing-results td { padding: 7px clamp(5px, 1.2vw, 14px); text-align: left; overflow-wrap: anywhere; }
+.staffing-results thead th { background: #eaede3; font-weight: 650; }
+.staffing-results th:first-child { width: 18%; }
+.staffing-results tbody tr + tr > * { border-top: 1px solid var(--line); }
+.staffing-results td strong { font-weight: 650; }
+.staffing-results small { margin-top: 2px; font: 500 .69rem/1.35 var(--mono); }
+.staffing-results .staffing-late strong { color: var(--warm); }
